@@ -41,6 +41,7 @@ def _write_ceew_artifacts(model_dir):
 def test_sgcc_live_feature_extractor_has_stable_26_feature_schema():
     dates = pd.date_range("2026-01-01", periods=30, freq="D")
     values = np.linspace(1.0, 2.0, 30)
+    values.setflags(write=False)
     frame = extract_window_features(values, dates)
     assert frame.shape == (1, 26)
     assert frame.columns.tolist() == FEATURE_COLUMNS

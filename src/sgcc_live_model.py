@@ -82,7 +82,9 @@ def _autocorrelation(values: np.ndarray, valid: np.ndarray, lag: int) -> np.ndar
 
 def extract_window_features(consumption: np.ndarray | list[float], dates: pd.DatetimeIndex | list[Any]) -> pd.DataFrame:
     """Return one feature row for a fixed 30-calendar-day consumption window."""
-    x = np.asarray(consumption, dtype=np.float64)
+    # Pandas may expose a read-only view for reindexed history; feature
+    # extraction normalizes invalid values in place, so always own the buffer.
+    x = np.array(consumption, dtype=np.float64, copy=True)
     if x.ndim == 1:
         x = x.reshape(1, -1)
     if x.ndim != 2:

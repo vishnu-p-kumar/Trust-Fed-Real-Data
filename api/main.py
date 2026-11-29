@@ -521,7 +521,7 @@ class SmartGridRuntime:
             anomaly_key = ("anomaly", meter_id)
             anomaly_latch = self.synthetic_incident_latches.get(anomaly_key)
             anomaly_score = float(record.get("anomaly_score") or 0.0)
-            anomaly_trigger = anomaly_score >= 0.7
+            anomaly_trigger = synthetic and anomaly_score >= 0.7
             if anomaly_trigger:
                 anomaly_latch = self._get_or_create_synthetic_latch("anomaly", meter_id, meter_id, 0.93)
             record["is_anomaly"] = int(anomaly_score >= 0.7)
