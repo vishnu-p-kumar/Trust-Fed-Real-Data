@@ -1,680 +1,149 @@
-# Model README: Electricity Theft and Anomaly Detection
+﻿# Model guide: Trust-Fed-Grid-X
 
-This file explains the models used in the project, why each model is used, why that model was chosen for this problem, and what other models could be used instead.
+This guide describes the models that are actually present in the repository, why each is used, and how to distinguish the default live-telemetry path from the optional synthetic demonstration path. The project is a research prototype. A model output is a signal for review, not proof of theft or pole tampering.
 
-The project does not use only one model because electricity theft detection is not a single task. It includes:
+## 1. System model map
 
-- anomaly detection
-- theft classification
-- demand forecasting
-- pole tamper detection
-- risk scoring
-- explainable AI
-- data drift monitoring
-- hyperparameter optimization
-
-## 1. Model Overview
-
-| Task | Model Used | File | Output |
+| Function | Main implementation | Model or method | Where it is used |
 | --- | --- | --- | --- |
-| Meter anomaly detection | Isolation Forest | `src/train_models.py`, `src/detect_anomaly.py` | `anomaly_score`, `is_anomaly` |
-| Theft classification | Random Forest Classifier | `src/train_models.py`, `src/theft_detector.py` | `random_forest_probability` |
-| Theft classification | XGBoost Classifier | `src/train_models.py`, `src/theft_detector.py` | `xgboost_probability` |
-| XGBoost fallback | HistGradientBoostingClassifier | `src/train_models.py` | boosted theft probability |
-| Final theft decision | Random Forest + XGBoost probability blend | `src/theft_detector.py` | `theft_probability`, `status` |
-| Demand forecasting | LSTM | `src/demand_forecasting.py` | next hour, next day, next week forecast |
-| Demand forecasting | Transformer Regressor | `src/transformer_forecasting.py` | transformer forecast comparison |
-| Forecast fallback | Seasonal baseline forecaster | `src/demand_forecasting.py`, `src/transformer_forecasting.py` | stable forecast without deep learning |
-| Pole tamper detection | Isolation Forest + heuristics | `src/pole_tamper_detector.py` | `tamper_probability`, `tamper_flag` |
-| Explainability | SHAP or feature-importance fallback | `src/explainable_ai.py` | prediction reasons |
-| Drift monitoring | Evidently or statistical fallback | `src/data_drift_monitor.py` | drift report |
-| Optimization | Optuna | `src/model_optimizer.py` | best hyperparameters |
+| Live theft suspicion | src/sgcc_live_model.py; api/main.py | HistGradientBoostingClassifier over 26 features from a rolling 30-day consumption window | Default live-telemetry mode |
+| Live early anomaly signal | api/main.py | Electrical range and power-factor rules | Live telemetry while the theft classifier is warming up and after it is ready |
+| Legacy/demo meter anomalies | src/detect_anomaly.py; src/train_models.py | IsolationForest trained on mostly normal engineered meter rows | Optional synthetic demonstration pipeline |
+| Legacy/demo theft classification | src/theft_detector.py; src/train_models.py | Random Forest plus XGBoost, or a scikit-learn boosting fallback | Optional synthetic demonstration pipeline and related prediction helpers |
+| Live next-day consumption | src/ceew_forecaster.py | HistGradientBoostingRegressor if it beats a persistence baseline on validation; otherwise the persistence baseline is selected | Default live telemetry, per meter |
+| Demo demand forecast | src/demand_forecasting.py; src/transformer_forecasting.py | LSTM and Transformer sequence models with seasonal/mean fallbacks | Legacy synthetic demo and aggregate demand views |
+| Pole anomaly/tamper signal | src/pole_monitoring.py; src/pole_tamper_detector.py | Energy-balance rules, historical deviation features, and a fitted-on-history IsolationForest | Pole monitoring analytics |
+| Research theft classifier | src/federated/experiment.py | Small logistic model trained with an in-project NumPy optimizer | Federated research experiment only; not the production meter model |
+| Federated client trust | src/federated/trust.py; src/federated/experiment.py | Validation-harm outlier rule and smoothed evidence score | HATTA/Trust research simulation |
 
-## 2. Why Multiple Models Are Used
+The separation is important: the default live theft classifier is not the Random Forest/XGBoost ensemble, the federated research classifier is not the live SGCC classifier, and CEEW is used for forecasting rather than theft labels.
 
-Electricity theft cannot be solved reliably using only one algorithm.
+## 2. Default live theft classifier
 
-A meter may be suspicious because:
+### Data and task
 
-- consumption suddenly drops
-- consumption suddenly spikes
-- voltage becomes irregular
-- power factor becomes poor
-- night usage becomes abnormal
-- actual and expected consumption differ
-- pole-level supplied energy does not match metered energy
-- current live data differs from training data
+The live model is trained from the SGCC-labelled historical benchmark. The raw source is expected to contain customer identifiers, the FLAG label, and daily consumption columns. The training pipeline turns one customer history into one or more fixed 30-calendar-day windows. Customer identifiers are retained only to keep each customer in a single train, validation, or test partition.
 
-Because of this, the project uses a layered model design:
+SGCC supplies consumption histories and theft labels, but it does not supply synchronized voltage/current measurements for this model. For that reason the live classifier intentionally uses daily-consumption profile features. It does not pretend that voltage or weather inputs were part of SGCC classifier training.
 
-1. Isolation Forest detects unusual meter behavior.
-2. Random Forest learns labelled theft patterns.
-3. XGBoost improves supervised theft probability.
-4. Probability calibration combines model output with anomaly and wastage signals.
-5. Risk scoring converts prediction into operational severity.
-6. LSTM and Transformer forecast future demand.
-7. Pole tamper detection finds illegal connections that may not be visible at meter level.
+### Feature construction
 
-## 3. Isolation Forest
+The feature builder is extract_window_features in src/sgcc_live_model.py. It receives a 30-day vector and its dates, handles missing/non-finite readings, then constructs these feature families:
 
-### Where It Is Used
+- Distribution and scale: mean, standard deviation, median, minimum, maximum, and the 10th, 25th, 75th, and 90th percentiles.
+- Missingness and near-zero use: zero rate and missing-day rate.
+- Relative variability: coefficient of variation and interquartile range.
+- Change through the window: means for the first, middle, and last thirds; recent-versus-early change; average, variability, and absolute size of daily changes; linear trend slope.
+- Repeated temporal structure: lag-1 and lag-7 autocorrelation, plus weekday and weekend mean consumption.
+- Tail behavior: the share of valid readings above the window's 90th percentile.
 
-Files:
+These summarize level, variability, gaps, trends, day-of-week differences, and repeated patterns while keeping inference bounded to a small row per meter. A 30-day window is long enough to represent several weekly cycles and short enough to update during live ingestion.
 
-- `src/train_models.py`
-- `src/detect_anomaly.py`
-- `src/pole_tamper_detector.py`
+### Classifier and training protocol
 
-Saved model:
+train_sgcc_live_model uses scikit-learn HistGradientBoostingClassifier with a fixed, compact tree-boosting configuration: learning rate 0.08, up to 90 boosting iterations, at most 15 leaves per tree, L2 regularization 1.5, and early stopping. It creates customer-disjoint partitions: a held-out test group set is reserved first, then a validation group set is drawn from the remaining training customers. The classifier is fitted on the remaining customers.
 
-- `models/isolation_forest.pkl`
+The threshold is selected on validation customers to meet a configured recall target (default 0.40), then evaluated once on the held-out test customers. Row-level window probabilities are averaged by customer for threshold selection and customer-level metrics. This avoids counting many windows from one customer as independent customers and avoids putting one customer's windows on both sides of the split.
 
-### Why It Is Used
+The artifacts are models/sgcc_live_theft_model.pkl and models/sgcc_live_theft_metadata.json. Metadata records provenance, features, threshold, split protocol, and test metrics. The detector rejects model metadata that does not identify SGCC-only training provenance.
 
-Isolation Forest is used for anomaly detection. Electricity theft and abnormal meter behavior are rare compared with normal usage. Isolation Forest is good for this because it isolates unusual points faster than normal points.
+### Live inference path
 
-In this project, it creates:
+1. POST /api/telemetry/readings validates the reading schema and authenticates the caller.
+2. ingest_telemetry_records persists incoming readings and combines them with the meter's saved history.
+3. Readings are grouped by calendar day and converted to daily kWh totals for each meter.
+4. score_daily_history forms the latest 30 calendar days and counts valid readings.
+5. Before 30 calendar days or 20 valid daily values are available, the result is Insufficient History. Missing history is not silently labeled Normal.
+6. Once ready, extract_window_features creates the same 26 columns used in training. HistGradientBoostingClassifier.predict_proba returns a theft suspicion probability.
+7. The selected validation threshold maps the probability to Electricity Theft or Normal. The API attaches history, provenance, and forecast fields to the result.
 
-- `anomaly_score`
-- `is_anomaly`
+Voltage and power factor are evaluated separately by _electrical_anomaly_score. Extreme voltage or low power factor can raise Anomaly before the theft model warms up. That is an electrical-quality warning, not a theft-classifier result.
 
-### Why This Model Was Chosen
+### Why this model was selected
 
-Isolation Forest was chosen because:
+HistGradientBoostingClassifier is a pragmatic match for this specific training table: it handles nonlinear interactions in numeric tabular features, supports missing values in the scikit-learn pipeline, trains and serves as one compact artifact, and avoids a separate XGBoost runtime dependency. The fixed-window summary features reduce a long sequence to a small vector, which keeps scoring efficient for many meters. Group holdouts and a validation-selected threshold also make its evaluation procedure explicit.
 
-- it works well for rare abnormal records
-- it does not require every abnormal pattern to be labelled
-- it is faster than many distance-based anomaly methods
-- it works well with tabular engineered features
-- it is easy to train and deploy
-- it can detect unknown suspicious behavior, not only known theft types
+This is a design choice, not proof that it beats every alternative. The repository does not run a complete, same-data, multi-seed comparison of all candidate live classifiers before selecting the production artifact. Test metrics and the dataset card should be reviewed before making performance claims.
 
-### Why It Is Suitable For This Project
+### Alternatives
 
-The project has synthetic theft labels, but real theft can happen in many unknown ways. A supervised classifier can learn only the patterns it has seen. Isolation Forest adds an unsupervised safety layer that can detect unusual behavior even if the exact theft type was not labelled.
-
-Example:
-
-A meter may not match a known `meter_bypass` pattern, but if it has strange voltage, unusual night consumption, and unexpected current-power relationship, Isolation Forest can still mark it as anomalous.
-
-### What Could Be Used Instead
-
-| Alternative Model | Could Be Used For | Advantage | Limitation |
+| Alternative | Potential advantage | Why the current live model is a reasonable prototype choice | Trade-off |
 | --- | --- | --- | --- |
-| One-Class SVM | anomaly detection | strong classic anomaly method | slow and sensitive to scaling/kernel choice |
-| Local Outlier Factor | anomaly detection | detects local density anomalies | less convenient for streaming prediction |
-| Autoencoder | anomaly detection | learns complex normal patterns | needs neural network tuning and more data |
-| KNN anomaly detection | anomaly detection | simple distance-based logic | slow for large datasets |
-| DBSCAN | anomaly clustering | finds dense normal groups | difficult to tune for mixed smart-meter data |
-| Elliptic Envelope | anomaly detection | simple statistical method | assumes data has Gaussian-like distribution |
+| Random Forest | Robust nonlinear tabular baseline; familiar feature importance | Strong candidate for the same fixed-window features | More trees/artifact weight and probability calibration may need attention |
+| XGBoost or LightGBM | Often strong on structured data; flexible objectives | Could be benchmarked on identical customer splits | Additional dependency and tuning; no evidence here that it is automatically superior |
+| Logistic regression | Simple and interpretable baseline | Useful baseline and easy to calibrate | Linear boundary may miss interactions in consumption-profile features |
+| LSTM/GRU or temporal CNN | Learns sequence order directly | Useful when a much larger temporal training set is available | More training and serving complexity; more sensitive to data volume and sequence handling |
+| Isolation Forest | Can surface unseen outliers without theft labels | Useful as an independent anomaly signal, not as a substitute for labels | Does not estimate theft probability and can flag benign rare customers |
+| One-Class SVM / LOF | Classical unsupervised baselines | Useful for a controlled anomaly comparison | Scaling, memory, and stream scoring can be challenging at fleet size |
 
-## 4. Random Forest Classifier
+## 3. Separate live anomaly signal and synthetic-demo anomaly model
 
-### Where It Is Used
+The live telemetry path uses electrical rules for immediate anomalies. A voltage below 180 V or above 260 V contributes a normalized severity; power factor below 0.65 contributes another. The largest severity is used, clipped to 0–1. A value at or above 0.70 is treated as an electrical anomaly. These thresholds are simple and auditable, but they are not an adaptive classifier and must be checked against local grid standards and calibrated sensors before operational use.
 
-Files:
+In the optional synthetic demo, score_anomalies in src/detect_anomaly.py uses an IsolationForest trained by train_all_models. It is fitted on the normal subset when available, using 220 trees. Its raw score is not a probability; the implementation maps its distance from a 97th-percentile training reference through a logistic transform so the chosen reference corresponds to severity 0.70. The demo status pipeline then uses anomaly output alongside the theft classifier.
 
-- `src/train_models.py`
-- `src/theft_detector.py`
+Isolation Forest was selected for the demo anomaly role because it can learn a boundary around common behavior without requiring a separate label for every unusual pattern. Alternatives include robust statistical limits, One-Class SVM, local density methods, or an autoencoder. Each has different scaling, calibration, memory, and false-positive trade-offs. The live product path does not load this IsolationForest artifact as its primary SGCC theft detector.
 
-Saved model:
+## 4. Optional synthetic-demo classifier
 
-- `models/random_forest.pkl`
+src/train_models.py fits two tabular classifiers on the synthetic/demo feature matrix: a 240-tree RandomForestClassifier with balanced subsampling and a boosted classifier. XGBoost is used when available; otherwise the code selects a scikit-learn HistGradientBoostingClassifier fallback. src/theft_detector.py combines their probability outputs as 0.45 × Random Forest + 0.55 × booster. It then applies the saved theft threshold (default 0.5 in this pipeline) and uses anomaly/wastage outputs for additional status categories.
 
-### Why It Is Used
+The ensemble was designed for a labeled, engineered tabular demo. Random Forest supplies bagged-tree stability; boosting corrects residual classification errors. It is not the model used by the default live SGCC telemetry path. Synthetic generator labels and seeded demo incidents are not independent evidence of utility theft, and synthetic model scores should not be reported as real-world accuracy.
 
-Random Forest is used for supervised theft classification. The generated dataset contains an `is_theft` label, so the model can learn the difference between normal and theft records.
+## 5. Demand forecasting models
 
-It produces:
+### Default live per-meter forecast
 
-- `random_forest_probability`
+The live path uses CEEW Mathura and Bareilly daily aggregates only for next-day consumption. CEEW does not have verified theft labels in the supplied files. CEEWConsumptionForecaster builds 11 predictors from the most recent seven daily values: seven lags, seven-day mean and standard deviation, and sine/cosine encodings of the target weekday.
 
-### Why This Model Was Chosen
+train_ceew_forecaster trains a HistGradientBoostingRegressor using chronological per-meter partitions. Its validation MAE is compared with a persistence forecast that repeats the most recent daily value. The model metadata selects the learned model only if it beats persistence; otherwise the forecaster uses the persistence baseline. Live forecasting returns a not-ready response until seven valid daily values exist for that meter.
 
-Random Forest was chosen because:
+This choice is cautious: the baseline is hard to beat for short, stable histories and prevents a more complex model from being selected without validation evidence. Alternatives include seasonal naive, exponential smoothing, ARIMA, Prophet, GRU/LSTM, temporal convolution, or a global transformer. Their suitability depends on the number and length of per-meter histories, seasonality, missingness, and whether they improve out-of-time MAE/RMSE.
 
-- it works very well on tabular data
-- it handles nonlinear relationships
-- it is more stable than a single decision tree
-- it handles noisy synthetic data well
-- it does not require feature scaling
-- it can use many electrical and weather features together
-- it supports class balancing with `class_weight="balanced_subsample"`
+### Synthetic-demo aggregate forecast
 
-### Why It Is Suitable For This Project
+The separate demand_forecasting and transformer_forecasting modules operate on an aggregate timestamped consumption series. They build 24-step lookback sequences for the demo LSTM and Transformer. If optional frameworks are unavailable or training history is too short, baseline forecasts use recent history (a mean for short histories and a repeated/blended 24-step pattern for longer histories). The synthetic demo report may compare LSTM, Transformer, and ensemble horizons. These are not the default live per-meter CEEW forecast model.
 
-Smart-meter theft detection uses structured features:
+## 6. Pole tamper model
 
-- voltage
-- current
-- power
-- consumption
-- power factor
-- temperature
-- humidity
-- rainfall
-- expected consumption
-- rolling average
-- night usage ratio
-- wastage score
-- area
-- usage profile
+Pole monitoring first groups meter rows by timestamp, transformer, and pole. simulate_pole_energy estimates meter energy, technical losses, supplied energy, and possible illegal/spike load. In this repository, some supply and event fields are simulated when real transformer measurements are absent; they must not be described as measured utility SCADA values.
 
-Random Forest is suitable because it can learn combinations of these features. For example, theft may not be visible from consumption alone, but consumption plus voltage irregularity plus night usage may reveal suspicious behavior.
+detect_pole_tampering in src/pole_tamper_detector.py compares current pole rows with historical pole summaries. It combines a weighted, explainable energy-gap/load-spike heuristic (70%) with a history-fitted IsolationForest score (30%). The model score is zero when insufficient history is available. A pole is flagged if the blended score reaches 0.72, the energy-gap ratio crosses the 0.12 mismatch threshold, or estimated missing load exceeds 1.5 times technical losses. The OR rule intentionally preserves obvious energy mismatches even if the model score is modest.
 
-### What Could Be Used Instead
+This hybrid was selected to retain transparent energy-balance reasons while allowing historical patterns to affect ranking. Alternatives include calibrated rules alone, regression residuals for expected supply, robust time-series forecasting, or topology-aware graph models. The current data path and simulated supply assumptions are not adequate for a production tamper verdict.
 
-| Alternative Model | Could Be Used For | Advantage | Limitation |
-| --- | --- | --- | --- |
-| Decision Tree | theft classification | very easy to explain | overfits easily |
-| Logistic Regression | baseline theft classification | simple and interpretable | too linear for complex theft patterns |
-| Support Vector Machine | theft classification | strong on smaller datasets | slower and needs careful scaling |
-| KNN | theft classification | simple similarity-based model | slow during prediction |
-| Naive Bayes | baseline classification | very fast | unrealistic independence assumption |
-| Extra Trees Classifier | theft classification | similar to Random Forest, often faster | can be more random and less stable |
+## 7. Federated research models
 
-## 5. XGBoost Classifier
+The Federated Research page runs a controlled experiment in src/federated/experiment.py. It trains a small logistic classifier using NumPy mini-batch updates over partitions of the supplied labelled feature data. The admin API currently supplies the prepared SGCC feature table and performs customer-group holdout. Calling run_experiment directly without a dataframe instead creates a generated scikit-learn classification fixture.
 
-### Where It Is Used
+This experiment model is intentionally small so the project can repeat client rounds, attacks, and aggregation strategies quickly. It is a research harness, not the deployed HistGradientBoosting live model. Its metrics describe that experimental classifier and split only.
 
-Files:
+The provisional HATTA method combines trust-weighted aggregation with coordinate-wise trimmed mean. Trust evidence includes validation loss harm, update integrity/norm evidence, and temporal consistency depending on the selected evidence mode. A robust median/MAD threshold and a multi-round suspicion streak determine when a client is flagged. Alternatives include FedAvg, FedProx, trimmed mean, Multi-Krum, and Trust-only aggregation, all exposed as comparators. HATTA is not established as superior, and the default experiment does not enable a formal differential-privacy guarantee.
 
-- `src/train_models.py`
-- `src/theft_detector.py`
+## 8. Risk, explanation, drift, and model selection boundaries
 
-Saved model:
+risk_scoring.py creates a stable priority score, separate from the theft probability: 60% theft probability, 25% anomaly severity, and 15% the largest available voltage-irregularity, power-factor-loss, or night-use signal. The score is clipped to component ranges and translated to Low/Medium/High/Critical bands. It ranks review work; it is not another trained classifier.
 
-- `models/xgboost_model.pkl`
+Explainability and drift monitoring provide operational context around predictions. They do not change model provenance or establish truth labels. If an optional package is unavailable, some modules use simpler fallback behavior; inspect the returned status/metadata rather than assuming a specific method ran.
 
-### Why It Is Used
+## 9. Reading results responsibly
 
-XGBoost is used as the stronger boosted theft classifier. It learns decision trees sequentially. Each new tree focuses on mistakes made by previous trees.
+- Verify the model source and dataset provenance in metadata before interpreting a score.
+- Keep customer/meter groups disjoint across training, validation, and test sets.
+- Report precision, recall, F1, PR-AUC, class counts, and threshold—not accuracy alone.
+- Treat live warm-up, missing sensor fields, and telemetry unit errors as separate from a model prediction.
+- Keep CEEW forecasting separate from theft labeling.
+- Treat simulated attacks, generated demo records, and inferred pole loads as simulations.
+- Use an alert to prioritize a qualified inspection; do not use model output alone to accuse a customer.
 
-It produces:
+## 10. Source map
 
-- `xgboost_probability`
-
-### Why This Model Was Chosen
-
-XGBoost was chosen because:
-
-- it performs very well on structured tabular datasets
-- it is widely used in fraud detection and risk scoring
-- it captures complex decision boundaries
-- it often gives stronger probability ranking than Random Forest
-- it handles nonlinear feature interactions well
-- it works well for imbalanced classification when tuned properly
-
-### Why It Is Suitable For This Project
-
-Electricity theft is similar to fraud detection. The suspicious class is rare, and important signals may be hidden in feature combinations.
-
-For example:
-
-- low reported consumption with high expected consumption
-- high current with low consumption
-- voltage drop during night hours
-- high seeded theft probability plus anomaly score
-
-XGBoost can learn such complex boundaries better than simple linear models.
-
-### Why Random Forest And XGBoost Are Both Used
-
-The project combines both models instead of depending on only one.
-
-In `src/theft_detector.py`, the first blend is:
-
-```text
-blended = 0.45 * random_forest_probability + 0.55 * xgboost_probability
-```
-
-Then the final theft probability is calibrated using:
-
-```text
-theft_probability =
-    0.70 * blended_model_probability
-  + 0.20 * seeded_theft_probability
-  + 0.07 * anomaly_score
-  + 0.03 * wastage_score
-```
-
-This gives most importance to the supervised models, but still considers anomaly and wastage evidence.
-
-### What Could Be Used Instead
-
-| Alternative Model | Could Be Used For | Advantage | Limitation |
-| --- | --- | --- | --- |
-| LightGBM | boosted theft classifier | very fast and accurate | extra dependency |
-| CatBoost | boosted theft classifier | excellent with categorical data | extra dependency |
-| HistGradientBoostingClassifier | boosted classifier | built into scikit-learn | may be less powerful than XGBoost |
-| GradientBoostingClassifier | boosted classifier | simple scikit-learn option | slower and older |
-| AdaBoost | boosted classifier | simple boosting method | weaker on complex tabular data |
-| Neural Network MLP | theft classification | can learn complex patterns | needs more tuning and less interpretable |
-
-## 6. HistGradientBoostingClassifier Fallback
-
-### Where It Is Used
-
-File:
-
-- `src/train_models.py`
-
-### Why It Is Used
-
-This model is used only when XGBoost is not available.
-
-The code checks:
-
-```python
-from xgboost import XGBClassifier
-```
-
-If import fails, the project uses:
-
-```python
-HistGradientBoostingClassifier
-```
-
-### Why This Fallback Was Chosen
-
-It was chosen because:
-
-- it is available in scikit-learn
-- it is a boosting model
-- it keeps the project running without XGBoost
-- it avoids breaking training on machines where XGBoost installation fails
-
-### What Could Be Used Instead
-
-- `GradientBoostingClassifier`
-- `AdaBoostClassifier`
-- `ExtraTreesClassifier`
-- `LightGBM` if installed
-- `CatBoost` if installed
-
-## 7. Final Theft Probability Model
-
-### Where It Is Used
-
-File:
-
-- `src/theft_detector.py`
-
-### Why It Is Used
-
-The final theft decision is not made from one model directly. The project combines:
-
-- Random Forest probability
-- XGBoost probability
-- anomaly score
-- seeded theft probability
-- wastage score
-
-### Why This Approach Was Chosen
-
-This approach was chosen because theft detection is a high-risk decision. Depending on only one model may create unstable results.
-
-The blended method is better because:
-
-- Random Forest adds stability
-- XGBoost adds stronger boosted classification
-- Isolation Forest adds anomaly evidence
-- wastage score adds domain-specific electrical evidence
-- seeded theft probability stabilizes live demo theft candidates
-
-### Final Status Rules
-
-The project assigns:
-
-- `Electricity Theft` if `theft_probability` meets the saved model threshold (currently a 0.5 fallback; tune on validation data before research use)
-- `Anomaly` if `is_anomaly == 1`
-- `Power Wastage` if `wastage_score >= 0.35`
-- `Normal` otherwise
-
-### What Could Be Used Instead
-
-| Alternative | Explanation |
-| --- | --- |
-| Hard voting ensemble | Use majority vote from different models |
-| Soft voting ensemble | Average probabilities from multiple models |
-| Stacking classifier | Train a meta-model over model outputs |
-| CalibratedClassifierCV | Improve probability calibration |
-| Business-rule engine | Use expert-defined theft rules |
-| Bayesian model | Combine evidence probabilistically |
-
-## 8. LSTM Demand Forecaster
-
-### Where It Is Used
-
-File:
-
-- `src/demand_forecasting.py`
-
-Saved model:
-
-- `models/lstm_model.h5`
-
-### Why It Is Used
-
-LSTM is used for demand forecasting. Electricity consumption is time-series data, meaning future demand depends on past demand.
-
-The project predicts:
-
-- next hour demand
-- next day demand
-- next week demand
-
-### Why This Model Was Chosen
-
-LSTM was chosen because:
-
-- it is designed for sequence data
-- it can learn hourly and daily usage patterns
-- it can remember information from previous time steps
-- it is commonly used for time-series forecasting
-- it is easy to explain in academic projects
-
-### Why It Is Suitable For This Project
-
-Electricity demand has patterns:
-
-- morning usage
-- evening peak usage
-- night usage
-- weekday/weekend difference
-- weather-based variation
-
-The LSTM uses a 24-hour lookback window, so it can learn daily consumption rhythm.
-
-### What Could Be Used Instead
-
-| Alternative Model | Could Be Used For | Advantage | Limitation |
-| --- | --- | --- | --- |
-| ARIMA/SARIMA | demand forecasting | good classical time-series model | less flexible for nonlinear behavior |
-| Prophet | demand forecasting | handles seasonality well | extra dependency |
-| GRU | demand forecasting | lighter than LSTM | similar benefit, less commonly explained |
-| Temporal CNN | demand forecasting | fast sequence model | less intuitive for interviews |
-| Random Forest Regressor | demand forecasting | works on engineered lag features | not naturally sequential |
-| XGBoost Regressor | demand forecasting | strong tabular forecasting with lags | requires careful feature design |
-| Moving Average | baseline forecast | simple and stable | cannot learn complex patterns |
-
-## 9. Transformer Regressor
-
-### Where It Is Used
-
-File:
-
-- `src/transformer_forecasting.py`
-
-Saved model:
-
-- `models/transformer_forecaster.pt`
-
-### Why It Is Used
-
-The Transformer Regressor is used as an advanced forecasting model. It gives a second forecast path that can be compared with LSTM.
-
-### Why This Model Was Chosen
-
-Transformer forecasting was chosen because:
-
-- transformers are modern sequence models
-- attention can learn relationships across the lookback window
-- it can model longer-range dependencies
-- it gives a useful comparison against LSTM
-- it makes the forecasting module more complete
-
-### Why It Is Suitable For This Project
-
-Electricity demand can depend on multiple previous time positions, not only the most recent hour. Transformer attention can learn which previous time steps are important.
-
-Example:
-
-The demand at 8 PM today may be related to:
-
-- 7 PM today
-- 8 PM yesterday
-- weekend/weekday patterns
-- previous peak hours
-
-### What Could Be Used Instead
-
-| Alternative Model | Could Be Used For | Advantage | Limitation |
-| --- | --- | --- | --- |
-| LSTM | sequence forecasting | simpler and proven | may struggle with longer dependencies |
-| GRU | sequence forecasting | lighter than LSTM | similar limitations |
-| Temporal Fusion Transformer | advanced forecasting | strong time-series transformer | more complex |
-| Informer | long-sequence forecasting | efficient long-range attention | advanced implementation |
-| N-BEATS | time-series forecasting | strong deep forecasting model | extra implementation effort |
-| XGBoost Regressor | forecast with lag features | strong and practical | requires manual lag features |
-
-## 10. Seasonal Baseline Forecaster
-
-### Where It Is Used
-
-Files:
-
-- `src/demand_forecasting.py`
-- `src/transformer_forecasting.py`
-
-### Why It Is Used
-
-The baseline forecaster is used when:
-
-- TensorFlow is unavailable
-- PyTorch is unavailable
-- the dataset is too small
-- trained deep learning model files are missing
-
-### Why This Model Was Chosen
-
-It was chosen because the project should not fail if deep learning dependencies are missing. The dashboard and API should still return forecast values.
-
-### What Could Be Used Instead
-
-- moving average
-- exponential smoothing
-- seasonal naive forecast
-- ARIMA
-- Prophet
-
-## 11. Pole Tamper Detection Model
-
-### Where It Is Used
-
-Files:
-
-- `src/pole_monitoring.py`
-- `src/pole_tamper_detector.py`
-
-### Why It Is Used
-
-Meter-level theft detection may miss illegal direct tapping from a pole. Pole monitoring compares supplied energy and metered energy.
-
-Core idea:
-
-```text
-energy_gap = supplied_energy - meter_energy_sum - technical_losses
-```
-
-If the gap is very high, it may indicate:
-
-- illegal connection
-- hidden load
-- unmetered usage
-- pole tampering
-- technical fault
-
-### Why This Approach Was Chosen
-
-It combines domain logic and anomaly detection:
-
-- energy-balance rules catch obvious mismatch
-- Isolation Forest catches abnormal pole behavior compared with history
-- heuristic scoring keeps the result explainable
-
-### What Could Be Used Instead
-
-| Alternative Model | Could Be Used For | Advantage | Limitation |
-| --- | --- | --- | --- |
-| Pure rule-based detection | pole tamper detection | easy to explain | may miss subtle cases |
-| Regression model | predict expected pole energy | useful for mismatch detection | needs good historical data |
-| Graph Neural Network | transformer-pole-meter topology | models grid structure directly | much more complex |
-| Bayesian network | uncertainty-aware tamper detection | interpretable probabilistic reasoning | harder to build |
-| Autoencoder | pole anomaly detection | learns normal pole patterns | needs more data |
-
-## 12. SHAP Explainability
-
-### Where It Is Used
-
-File:
-
-- `src/explainable_ai.py`
-
-### Why It Is Used
-
-SHAP is used to explain why a prediction is suspicious. A theft detection system should not only say "theft probability is high"; it should explain which features contributed.
-
-### Why This Method Was Chosen
-
-SHAP was chosen because:
-
-- it is widely used for model explainability
-- it works well with tree-based models
-- it gives feature-level contribution values
-- it helps make predictions understandable to inspectors
-
-### What Could Be Used Instead
-
-| Alternative | Use |
-| --- | --- |
-| LIME | local explanation for individual predictions |
-| permutation importance | global feature importance |
-| tree feature importance | simple model-level explanation |
-| partial dependence plots | show feature effect |
-| rule-based explanations | manually generated reasons |
-
-## 13. Evidently Drift Monitoring
-
-### Where It Is Used
-
-File:
-
-- `src/data_drift_monitor.py`
-
-### Why It Is Used
-
-Evidently is used to monitor drift between historical training data and recent live data.
-
-Drift can happen because:
-
-- weather changes
-- user behavior changes
-- new meters are added
-- area demand changes
-- theft patterns change
-- sensor quality changes
-
-### Why This Method Was Chosen
-
-It was chosen because:
-
-- it is designed for ML monitoring
-- it can detect feature drift
-- it can report data quality issues
-- it supports production-style model monitoring
-
-### What Could Be Used Instead
-
-- Kolmogorov-Smirnov test
-- Population Stability Index
-- Jensen-Shannon divergence
-- Chi-square test for categorical drift
-- custom mean/variance shift checks
-- NannyML
-- WhyLabs
-
-## 14. Optuna Hyperparameter Optimization
-
-### Where It Is Used
-
-File:
-
-- `src/model_optimizer.py`
-
-Saved output:
-
-- `models/optimizer_best_params.json`
-
-### Why It Is Used
-
-Optuna is used to automatically tune model parameters.
-
-It can tune:
-
-- Isolation Forest contamination
-- Random Forest max depth
-- XGBoost learning rate
-
-### Why This Method Was Chosen
-
-Optuna was chosen because:
-
-- it is efficient
-- it is easy to integrate
-- it searches better parameters automatically
-- it avoids fully manual trial-and-error tuning
-
-### What Could Be Used Instead
-
-| Alternative | Advantage | Limitation |
-| --- | --- | --- |
-| GridSearchCV | simple exhaustive search | slow |
-| RandomizedSearchCV | faster than grid search | less guided |
-| Bayesian optimization | efficient | more setup |
-| manual tuning | easy for small experiments | not systematic |
-| Hyperopt | popular optimizer | extra dependency |
-
-## 15. Why These Models Were Finally Selected
-
-The final choices were made because they match the project requirements.
-
-### For anomaly detection
-
-Isolation Forest was selected because theft is rare and abnormal behavior may not always be labelled.
-
-### For theft classification
-
-Random Forest and XGBoost were selected because smart-meter data is structured/tabular and contains nonlinear feature interactions.
-
-### For forecasting
-
-LSTM and Transformer were selected because electricity demand is sequential time-series data.
-
-### For reliability
-
-Fallback models were added so the project can still run even if optional libraries are unavailable.
-
-### For real-world usefulness
-
-SHAP, drift monitoring, risk scoring, and pole tamper detection were added because a practical system needs more than raw prediction accuracy.
-
-## 16. Complete Alternatives Summary
-
-| Current Model | Main Purpose | Best Alternatives |
-| --- | --- | --- |
-| Isolation Forest | meter anomaly detection | One-Class SVM, LOF, autoencoder, DBSCAN |
-| Random Forest | theft classification | Extra Trees, Decision Tree, SVM, Logistic Regression |
-| XGBoost | boosted theft classification | LightGBM, CatBoost, HistGradientBoosting |
-| LSTM | time-series forecasting | GRU, ARIMA, Prophet, Temporal CNN |
-| Transformer | advanced forecasting | Temporal Fusion Transformer, Informer, N-BEATS |
-| Seasonal baseline | fallback forecasting | moving average, exponential smoothing |
-| SHAP | explainability | LIME, permutation importance, feature importance |
-| Evidently | drift monitoring | PSI, KS test, WhyLabs, NannyML |
-| Optuna | hyperparameter tuning | GridSearchCV, RandomizedSearchCV, Hyperopt |
-
-## 17. Short Interview Answer
-
-If asked "Which models did you use and why?", you can answer:
-
-This project uses a multi-model approach. Isolation Forest is used for anomaly detection because theft is rare and abnormal behavior may not always be labelled. Random Forest and XGBoost are used for theft classification because smart-meter data is tabular and contains nonlinear relationships between voltage, current, consumption, weather, usage profile, and wastage. Their probabilities are blended and calibrated with anomaly score, wastage score, and seeded theft probability to produce the final theft probability. LSTM and Transformer models are used for demand forecasting because electricity consumption is time-series data. The project also includes fallback models, SHAP explainability, drift monitoring with Evidently, Optuna optimization, and pole-level tamper detection using energy-balance logic plus anomaly detection.
+- Live telemetry runtime and API: api/main.py
+- SGCC model: src/sgcc_live_model.py and scripts/train_sgcc_live_model.py
+- CEEW forecast: src/ceew_forecaster.py and scripts/train_ceew_forecaster.py
+- Legacy/demo tabular training: src/train_models.py, src/detect_anomaly.py, src/theft_detector.py
+- Demo LSTM and Transformer: src/demand_forecasting.py, src/transformer_forecasting.py
+- Pole scoring: src/pole_monitoring.py, src/pole_tamper_detector.py
+- Composite risk: src/risk_scoring.py
+- Federated research: src/federated/experiment.py, src/federated/trust.py, src/federated/aggregators.py
+- Data limitations: docs/DATASET_CARD.md, docs/KNOWN_LIMITATIONS.md, docs/EXPERIMENTS.md
