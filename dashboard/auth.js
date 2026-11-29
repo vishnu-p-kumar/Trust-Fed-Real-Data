@@ -245,8 +245,9 @@
                 <input class="form-control" name="name" required />
               </div>
               <div class="mb-3">
-                <label class="form-label">Username</label>
-                <input class="form-control" name="username" required />
+                <label class="form-label">Gmail address (login username)</label>
+                <input class="form-control" name="username" type="email" autocomplete="username" minlength="16" maxlength="40" pattern="(?=.{6,30}@gmail\\.com$)(?!.*\\.\\.)[A-Za-z0-9](?:[A-Za-z0-9.]*[A-Za-z0-9])?@gmail\\.com" title="Enter a Gmail address, such as name@gmail.com." placeholder="name@gmail.com" required />
+                <div class="form-text">The inspector signs in with this Gmail address. Enter their password in the separate Password field.</div>
               </div>
               <div class="mb-3">
                 <label class="form-label">Assigned Area</label>
@@ -256,7 +257,7 @@
               </div>
               <div class="mb-0">
                 <label class="form-label">Password</label>
-                <input class="form-control" name="password" type="password" required />
+                <input class="form-control" name="password" type="password" autocomplete="new-password" minlength="6" required />
               </div>
               <div class="mt-3">
                 <label class="form-label">Telegram Chat ID</label>

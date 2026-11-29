@@ -32,3 +32,32 @@ def test_admin_creates_client_and_client_has_isolated_session(tmp_path,monkeypat
         assert profile.status_code==200,profile.text
         assert profile.json()["client"]["client_id"]==client["client_id"]
         assert admin.get("/api/clients").status_code==403
+
+
+def test_admin_can_list_collecting_federated_rounds(monkeypatch):
+    monkeypatch.setenv("SMARTGRID_SESSION_SECRET","x"*48)
+    monkeypatch.setattr(api_main.runtime,"bootstrap",lambda:None)
+    monkeypatch.setattr(api_main.runtime,"send_telegram_status",lambda *a,**k:{"status":"skipped"})
+    monkeypatch.setattr(api_main.runtime,"simulation_loop",idle)
+    expected=[{"round_id":"R-OPEN-123","model_version":2,"created_at":1.0}]
+    monkeypatch.setattr(api_main.tenant_platform,"list_collecting_rounds",lambda:expected)
+    monkeypatch.setattr(api_main,"_require_role",lambda request,role:{"role":role})
+    with TestClient(api_main.app) as admin:
+        response=admin.get("/api/admin/federated/rounds")
+    assert response.status_code==200
+    assert response.json()["rounds"]==expected
+
+def test_admin_can_delete_client(monkeypatch,tmp_path):
+    monkeypatch.setenv("TRUSTFED_DB_PATH",str(tmp_path/"delete_client.sqlite3"))
+    monkeypatch.setattr(api_main.runtime,"bootstrap",lambda:None)
+    monkeypatch.setattr(api_main.runtime,"send_telegram_status",lambda *a,**k:{"status":"skipped"})
+    monkeypatch.setattr(api_main.runtime,"simulation_loop",idle)
+    api_main.tenant_platform.init_db()
+    client=api_main.tenant_platform.create_client(organization="Delete Utility",name="Admin",
+        email="delete@example.com",username="delete-client",password="StrongPassword123")
+    monkeypatch.setattr(api_main,"_require_role",lambda request,role:{"id":"admin-test","role":role})
+    with TestClient(api_main.app) as admin:
+        response=admin.delete(f"/api/clients/{client['client_id']}")
+        missing=admin.delete(f"/api/clients/{client['client_id']}")
+    assert response.status_code==200 and response.json()["deleted"] is True
+    assert missing.status_code==404

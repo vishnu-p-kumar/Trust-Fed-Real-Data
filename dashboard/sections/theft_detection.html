@@ -28,7 +28,7 @@
         <div>
           <p class="eyebrow mb-0">Fraud Analytics</p>
           <h2>Electricity Theft Detection</h2>
-          <p>Prioritize high-risk meters using blended theft probability, anomaly behavior, and operational context.</p>
+          <p>Review calibrated theft probability beside a separate 0–100 priority score that blends probability, anomaly severity, and electrical context.</p>
         </div>
         <div class="section-header-actions">
           <span class="live-pill"><i class="bi bi-shield-exclamation"></i> Investigation queue</span>
@@ -52,12 +52,12 @@
         <article class="kpi-card glass-card">
           <span class="kpi-label">Average Risk Score</span>
           <strong class="kpi-value" id="theftAverageRisk">0.0</strong>
-          <div class="kpi-meta">Mean risk across current theft alerts</div>
+          <div class="kpi-meta">Composite: 60% probability, 25% anomaly, 15% electrical context</div>
         </article>
         <article class="kpi-card glass-card">
           <span class="kpi-label">Average Theft Probability</span>
-          <strong class="kpi-value" id="theftAverageProbability">0.00</strong>
-          <div class="kpi-meta">Blended classifier output for flagged meters</div>
+          <strong class="kpi-value" id="theftAverageProbability">0.0%</strong>
+          <div class="kpi-meta">Average classifier probability for flagged meters</div>
         </article>
         <article class="kpi-card glass-card">
           <span class="kpi-label">Critical Areas</span>
@@ -69,7 +69,7 @@
       <div class="section-grid two-up">
         <article class="chart-card glass-card">
           <h3>Risk Distribution by Region</h3>
-          <p>Average risk score with critical meter concentration.</p>
+          <p>Average composite priority score with critical meter concentration.</p>
           <div class="chart-host"><canvas id="theftRiskChart"></canvas></div>
         </article>
         <article class="chart-card glass-card">
@@ -81,7 +81,7 @@
 
       <article class="table-card glass-card mt-3">
         <h3>Electricity Theft Panel</h3>
-        <p>Sortable, filterable meter investigation queue for suspected non-technical losses.</p>
+        <p>Positive theft detections when present; otherwise, the highest-risk meter candidates with their current classification.</p>
         <div class="filter-bar">
           <input class="form-control" id="theftSearch" type="search" placeholder="Search meter or area" />
           <select class="form-select" id="theftAreaFilter">
@@ -97,14 +97,13 @@
           <thead>
             <tr>
               <th>Meter ID</th>
-              <th>Source</th>
               <th>Region</th>
               <th>Area</th>
               <th>Latitude</th>
               <th>Longitude</th>
               <th>Risk Score</th>
-              <th>Displayed Probability</th>
-              <th>Raw SGCC Probability</th>
+              <th>Theft Probability</th>
+              <th>Classification</th>
               <th>Detection Time</th>
             </tr>
           </thead>
@@ -113,9 +112,9 @@
       </article>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-    <script src="../components/core.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-chart-ready'))" src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-plotly-ready'))" src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
     <script src="../components/charts.js"></script>
     <script>
       (function () {
@@ -169,7 +168,7 @@
           const body = document.getElementById("theftTableBody");
           const records = filteredRecords();
           if (!records.length) {
-            body.innerHTML = '<tr><td colspan="9"><div class="empty-state">No theft cases match the current filters.</div></td></tr>';
+            body.innerHTML = '<tr><td colspan="9"><div class="empty-state">No meter candidates match the current filters.</div></td></tr>';
             return;
           }
           body.innerHTML = records
@@ -177,14 +176,13 @@
               (record) => `
                 <tr>
                   <td>${escapeHTML(record.meter_id)}</td>
-                  <td>${record.source === "synthetic_live_demo" ? "Synthetic demo" : "Meter"}</td>
                   <td>${escapeHTML(record.region || "Bengaluru")}</td>
                   <td>${escapeHTML(record.area || "-")}</td>
                   <td>${SmartGridDashboard.formatDecimal(record.latitude || 0, 4)}</td>
                   <td>${SmartGridDashboard.formatDecimal(record.longitude || 0, 4)}</td>
-                  <td><span class="severity-pill critical">${SmartGridDashboard.formatDecimal(record.risk_score || 0, 1)}</span></td>
-                  <td>${SmartGridDashboard.formatDecimal(record.theft_probability || 0, 2)}</td>
-                  <td>${record.model_theft_probability == null ? "—" : SmartGridDashboard.formatDecimal(record.model_theft_probability, 2)}</td>
+                  <td><span class="severity-pill ${escapeHTML(String(record.risk_level || "low").toLowerCase())}">${SmartGridDashboard.formatDecimal(record.risk_score || 0, 1)}</span></td>
+                  <td>${SmartGridDashboard.formatDecimal(Number(record.theft_probability || 0) * 100, 1)}%</td>
+                  <td>${escapeHTML(record.status || "Normal")}</td>
                   <td>${escapeHTML(String(record.timestamp || "").replace("T", " ").slice(0, 19))}</td>
                 </tr>
               `
@@ -201,7 +199,7 @@
 
           metric("theftAlertCount", SmartGridDashboard.formatNumber(summary.count || theft.count || 0));
           metric("theftAverageRisk", SmartGridDashboard.formatDecimal(summary.average_risk_score || 0, 1));
-          metric("theftAverageProbability", SmartGridDashboard.formatDecimal(summary.average_theft_probability || 0, 2));
+          metric("theftAverageProbability", `${SmartGridDashboard.formatDecimal(Number(summary.average_theft_probability || 0) * 100, 1)}%`);
           metric("theftCriticalAreas", SmartGridDashboard.formatNumber(summary.critical_areas || 0));
 
           const areaFilter = document.getElementById("theftAreaFilter");
@@ -244,7 +242,7 @@
             [
               {
                 x: records.map((row) => Number(row.anomaly_score || 0)),
-                y: records.map((row) => Number(row.theft_probability || 0)),
+                y: records.map((row) => Number(row.theft_probability || 0) * 100),
                 text: records.map((row) => `${row.meter_id} | ${row.area}<br>${row.reason || ""}`),
                 mode: "markers",
                 type: "scatter",
@@ -263,7 +261,7 @@
             ],
             {
               xaxis: { title: "Anomaly score" },
-              yaxis: { title: "Theft probability" },
+              yaxis: { title: "Theft probability (%)", range: [0, 100] },
             }
           );
 

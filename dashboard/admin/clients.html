@@ -10,10 +10,16 @@
     :root{color-scheme:dark;--bg:#08111f;--panel:#111d30;--line:#26364e;--muted:#9aabc2;--cyan:#67e8f9;--green:#6ee7b7}
     body{background:var(--bg);color:#e8eef8}.navbar{background:#0b1628}.page-head{padding:28px 0 18px}.eyebrow{color:var(--cyan);font-size:.75rem;letter-spacing:.13em;text-transform:uppercase}.page-title{font-weight:700}.muted{color:var(--muted)}
     .panel,.metric{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}.metric-label{color:var(--muted);font-size:.85rem}.metric-value{font-size:1.65rem;font-weight:700;margin-top:4px}.metric-value.cyan{color:var(--cyan)}.section-nav{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 20px}.section-nav a{color:#c7d5e8;text-decoration:none;border:1px solid var(--line);border-radius:999px;padding:7px 13px;font-size:.88rem}.section-nav a:hover{border-color:var(--cyan);color:var(--cyan)}
-    .table{--bs-table-bg:transparent;--bs-table-color:#dce6f5;--bs-table-border-color:#27364b;vertical-align:middle}.table thead th{color:#9fb2ca;font-size:.76rem;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}.table td{font-size:.88rem}.badge-soft{background:#153147;color:#a5f3fc}.score{font-weight:700;font-variant-numeric:tabular-nums}.progress{background:#25354b;height:7px;min-width:76px}.hash{font-family:ui-monospace,monospace;font-size:.76rem;color:#92a6bf}.event-type{font-weight:600;color:#d8e7fa}.detail-pill{display:inline-block;margin:2px 5px 2px 0;padding:3px 7px;border-radius:6px;background:#1a2a40;color:#bed0e6;font-size:.75rem}.empty{color:var(--muted);text-align:center;padding:22px}.form-control{background:#0b1628;color:#e8eef8;border-color:#33445c}.form-control:focus{background:#0b1628;color:#fff}.result-secret{overflow-wrap:anywhere;background:#091321;border:1px solid #2a3d56;padding:10px;border-radius:8px}.anchor-section{scroll-margin-top:80px}
+    .table{--bs-table-bg:transparent;--bs-table-color:#dce6f5;--bs-table-border-color:#27364b;vertical-align:middle}.table thead th{color:#9fb2ca;font-size:.76rem;text-transform:uppercase;letter-spacing:.04em;white-space:nowrap}.table td{font-size:.88rem}.badge-soft{background:#153147;color:#a5f3fc}.score{font-weight:700;font-variant-numeric:tabular-nums}.progress{background:#25354b;height:7px;min-width:76px}.hash{font-family:ui-monospace,monospace;font-size:.76rem;color:#92a6bf}.event-type{font-weight:600;color:#d8e7fa}.detail-pill{display:inline-block;margin:2px 5px 2px 0;padding:3px 7px;border-radius:6px;background:#1a2a40;color:#bed0e6;font-size:.75rem}.empty{color:var(--muted);text-align:center;padding:22px}.form-control,.form-select{background:#0b1628;color:#e8eef8;border-color:#33445c}.form-control:focus,.form-select:focus{background:#0b1628;color:#fff}.round-option{min-width:210px;text-align:left}.result-secret{overflow-wrap:anywhere;background:#091321;border:1px solid #2a3d56;padding:10px;border-radius:8px}.anchor-section{scroll-margin-top:80px}
+    :root[data-theme="light"]{color-scheme:light;--bg:#f3f6fb;--panel:#fff;--line:#d8e0eb;--muted:#617089;--cyan:#087e8b;--green:#047857;--text:#172033}
+    :root[data-theme="dark"]{color-scheme:dark;--text:#e8eef8}
+    body[data-theme="light"]{background:var(--bg);color:var(--text)}body[data-theme="light"] .navbar{background:#fff;border-color:var(--line)!important}body[data-theme="light"] .navbar-brand,body[data-theme="light"] .navbar .text-light{color:var(--text)!important}body[data-theme="light"] .navbar .text-info{color:var(--cyan)!important}
+    body[data-theme="light"] .panel,body[data-theme="light"] .metric,body[data-theme="light"] .modal-content{background:var(--panel);border-color:var(--line);color:var(--text)}body[data-theme="light"] .table{--bs-table-color:var(--text);--bs-table-border-color:var(--line)}body[data-theme="light"] .table thead th{color:var(--muted)}body[data-theme="light"] .section-nav a{color:var(--text)}body[data-theme="light"] .section-nav a:hover{color:var(--cyan)}
+    body[data-theme="light"] .form-control,body[data-theme="light"] .form-select{background:#fff;color:var(--text);border-color:#cbd5e1}body[data-theme="light"] .form-control:focus,body[data-theme="light"] .form-select:focus{background:#fff;color:var(--text)}body[data-theme="light"] .detail-pill{background:#e8eef5;color:#334155}body[data-theme="light"] .event-type,body[data-theme="light"] .hash{color:#475569}body[data-theme="light"] .progress{background:#e2e8f0}body[data-theme="light"] .result-secret{background:#f8fafc;border-color:var(--line);color:var(--text)}body[data-theme="light"] .btn-outline-light{color:#334155;border-color:#94a3b8}body[data-theme="light"] .modal-header,body[data-theme="light"] .modal-footer{border-color:var(--line)!important}
+    body.embedded .navbar{display:none!important}
   </style>
 </head>
-<body>
+<body data-theme="dark">
   <nav class="navbar navbar-dark border-bottom border-secondary px-3 px-lg-4"><a class="navbar-brand" href="../index.html">← Control Center</a><div class="d-flex align-items-center gap-3"><a class="text-info text-decoration-none" href="investigations.html">Investigations</a><span class="text-light">Federated Clients</span></div></nav>
   <main class="container-fluid px-3 px-lg-4 pb-5">
     <header class="page-head"><div class="eyebrow">Administration · Federated learning</div><h1 class="page-title h2 mt-2 mb-1">Federated Client Workspace</h1><p class="muted mb-0">Manage client organizations, coordinate training rounds, monitor trust signals, and inspect the audit trail.</p></header>
@@ -27,12 +33,12 @@
 
     <section id="clientsSection" class="anchor-section mb-4">
       <div class="d-flex justify-content-between align-items-end mb-3"><div><div class="eyebrow">Organizations</div><h2 class="h4 mb-0">Client management</h2></div><div class="d-flex gap-2"><button id="openCreateClient" class="btn btn-info" type="button" data-bs-toggle="modal" data-bs-target="#createClientModal"><i class="bi bi-person-plus me-1"></i>Create Client</button><button id="refresh" class="btn btn-outline-light btn-sm">Refresh data</button></div></div>
-      <section class="panel"><h3 class="h5">Registered clients</h3><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Client</th><th>Organization</th><th>Region / location</th><th>Status</th><th>Last seen</th><th>Action</th></tr></thead><tbody id="clients"><tr><td colspan="6" class="empty">Loading clients…</td></tr></tbody></table></div></section>
+      <section class="panel"><h3 class="h5">Registered clients</h3><p id="clientTelegramFeedback" class="small mt-2" aria-live="polite"></p><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Client</th><th>Organization</th><th>Region / location</th><th>Status</th><th>Last seen</th><th>Action</th></tr></thead><tbody id="clients"><tr><td colspan="6" class="empty">Loading clients…</td></tr></tbody></table></div></section>
     </section>
 
-    <section id="roundsSection" class="anchor-section panel mb-4"><div class="eyebrow">Coordinator</div><h2 class="h4">Training rounds</h2><p class="muted small">Open a round for client submissions, then aggregate accepted updates after participants have submitted.</p><div class="d-flex flex-wrap align-items-center gap-2"><button id="newRound" class="btn btn-info">Open training round</button><span id="roundId" class="badge badge-soft d-none"></span><button id="aggregate" class="btn btn-success" disabled>Aggregate selected round</button></div><div id="roundResult" class="mt-3 small" aria-live="polite"></div></section>
+    <section id="roundsSection" class="anchor-section panel mb-4"><div class="eyebrow">Coordinator</div><h2 class="h4">Training rounds</h2><p class="muted small">Open a round for client submissions, select its button below, then aggregate accepted updates.</p><button id="newRound" class="btn btn-info mb-3">Open training round</button><div id="roundOptions" class="d-flex flex-wrap gap-2 mb-3" role="group" aria-label="Select a training round"><span class="muted small">Loading open rounds…</span></div><button id="aggregate" class="btn btn-success" disabled>Aggregate selected round</button><span id="roundId" class="badge badge-soft d-none ms-2"></span><div id="roundResult" class="mt-3 small" aria-live="polite"></div></section>
 
-    <section id="trustSection" class="anchor-section panel mb-4"><div class="d-flex justify-content-between align-items-end mb-2"><div><div class="eyebrow">Client health</div><h2 class="h4 mb-0">Trust monitoring</h2></div><span class="muted small">Latest 100 records</span></div><p class="muted small">New scores are recalculated per round from the client signature, coordinator labeled-reference AUC, peer similarity, and poisoning indicators. A valid signature confirms who submitted an update; it does not certify the data. The CSV poison marker is reported by the client; coordinator AUC is calculated independently. Older records retain the scores from the previous formula.</p><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Client</th><th>Round</th><th>Trust score</th><th>Client signature</th><th>Peer similarity</th><th>Coordinator validation AUC</th><th>Poisoning risk</th><th>Aggregation weight</th><th>Result</th><th>Recorded</th></tr></thead><tbody id="trustRows"><tr><td colspan="10" class="empty">Loading trust records…</td></tr></tbody></table></div></section>
+    <section id="trustSection" class="anchor-section panel mb-4"><div class="d-flex justify-content-between align-items-end mb-2"><div><div class="eyebrow">Client health</div><h2 class="h4 mb-0">Trust monitoring</h2></div><span class="muted small">Latest 100 records</span></div><p class="muted small">New scores are recalculated per round from the client signature, coordinator labeled-reference AUC, peer similarity, and poisoning indicators. A valid signature confirms who submitted an update; it does not certify the data. The CSV poison marker is reported by the client; coordinator AUC is calculated independently. Accepted updates show “Pending” until their round is aggregated; rejected updates receive no weight.</p><div class="table-responsive"><table class="table table-sm"><thead><tr><th>Client</th><th>Round</th><th>Trust score</th><th>Client signature</th><th>Peer similarity</th><th>Coordinator validation AUC</th><th>Poisoning risk</th><th>Aggregation weight</th><th>Result</th><th>Recorded</th></tr></thead><tbody id="trustRows"><tr><td colspan="10" class="empty">Loading trust records…</td></tr></tbody></table></div></section>
 
     <section id="auditSection" class="anchor-section panel"><div class="d-flex justify-content-between align-items-end mb-2"><div><div class="eyebrow">Accountability</div><h2 class="h4 mb-0">Audit log</h2></div><div id="auditBadge" class="badge text-bg-secondary">Checking chain…</div></div><p id="auditDescription" class="muted small">Events show administrative and federated actions with chain verification status.</p><div class="table-responsive"><table class="table table-sm"><thead><tr><th>#</th><th>Event</th><th>Actor</th><th>Details</th><th>Event hash</th><th>Recorded</th></tr></thead><tbody id="auditRows"><tr><td colspan="6" class="empty">Loading audit events…</td></tr></tbody></table></div></section>
   </main>
@@ -49,7 +55,8 @@
             <div class="col-md-6"><label class="form-label">Username</label><input class="form-control" name="username" required minlength="3" maxlength="80"></div>
             <div class="col-md-6"><label class="form-label">Initial password</label><input class="form-control" name="password" type="password" required minlength="10" maxlength="256"></div>
             <div class="col-md-3"><label class="form-label">Region</label><input class="form-control" name="region" maxlength="100"></div>
-            <div class="col-md-3"><label class="form-label">Location</label><input class="form-control" name="location" maxlength="160"></div>
+            <div class="col-md-3"><label class="form-label">Location</label><input class="form-control" name="location" maxlength="160" placeholder="e.g. Whitefield or Bengaluru"></div>
+            <div class="col-md-6"><label class="form-label">Telegram chat ID <span class="muted">(optional)</span></label><input class="form-control" name="telegram_chat_id" inputmode="numeric" pattern="-?\d{6,20}" maxlength="20" placeholder="For area-specific client alerts"></div>
           </div>
           <div id="result" class="mt-3 small" aria-live="polite"></div>
         </div>
@@ -58,6 +65,26 @@
     </div></div>
   </div>
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-  <script src="clients.js?v=2026-10-31-create-client-modal-v1"></script>
+  <script src="clients.js?v=2026-11-28-client-telegram-feedback-v1"></script>
+  <script>
+    (() => {
+      const validTheme = value => value === "light" || value === "dark";
+      const applyTheme = theme => {
+        if (!validTheme(theme)) return;
+        document.documentElement.dataset.theme = theme;
+        document.body.dataset.theme = theme;
+      };
+      try { applyTheme(localStorage.getItem("smartgrid_theme") || "dark"); } catch (_) {}
+      if (window.parent !== window) document.body.classList.add("embedded");
+      window.addEventListener("message", event => {
+        if (event.source !== window.parent) return;
+        const message = event.data || {};
+        if ((message.type === "dashboard-config" || message.type === "theme-change") && validTheme(message.theme)) applyTheme(message.theme);
+      });
+      window.addEventListener("storage", event => {
+        if (event.key === "smartgrid_theme" && validTheme(event.newValue)) applyTheme(event.newValue);
+      });
+    })();
+  </script>
 </body>
 </html>

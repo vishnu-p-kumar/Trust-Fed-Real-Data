@@ -31,6 +31,9 @@
           <p>Realtime KPIs, regional demand balance, and immediate operating risks across the Bengaluru grid.</p>
         </div>
         <div class="section-header-actions">
+          <a class="btn btn-outline-info" id="modelEvaluationLink" href="../model-metrics.html?v=2026-11-28-live-model-reference-v1" target="_blank" rel="noopener">
+            <i class="bi bi-graph-up-arrow"></i> Model Evaluation Metrics
+          </a>
           <span class="live-pill"><i class="bi bi-broadcast-pin"></i> Live refresh every 3 seconds</span>
         </div>
       </header>
@@ -95,9 +98,9 @@
       </div>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-    <script src="../components/core.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-chart-ready'))" src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-plotly-ready'))" src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
     <script src="../components/charts.js"></script>
     <script>
       (function () {
@@ -278,6 +281,14 @@
           },
         });
       })();
+    </script>
+    <script>
+      document.getElementById("modelEvaluationLink")?.addEventListener("click", event => {
+        event.preventDefault();
+        const metricsWindow = window.open(event.currentTarget.href, "_blank");
+        if (metricsWindow) metricsWindow.opener = null;
+        else window.location.assign(event.currentTarget.href);
+      });
     </script>
   </body>
 </html>

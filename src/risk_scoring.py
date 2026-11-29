@@ -21,14 +21,10 @@ def _series_or_default(dataframe: pd.DataFrame, column: str, default: float = 0.
 
 
 def _normalise_series(series: pd.Series) -> pd.Series:
-    numeric = pd.to_numeric(series, errors="coerce").fillna(0.0).clip(lower=0.0)
-    maximum = float(numeric.max()) if not numeric.empty else 0.0
-    minimum = float(numeric.min()) if not numeric.empty else 0.0
-    if maximum <= 1.0 and minimum >= 0.0:
-        return numeric.clip(0.0, 1.0)
-    if np.isclose(maximum, minimum):
-        return pd.Series(0.0, index=numeric.index, dtype=float)
-    return ((numeric - minimum) / (maximum - minimum)).clip(0.0, 1.0)
+    # All risk components are defined on a 0–1 scale. Never min-max normalize
+    # against the current page/fleet: that makes the same meter's score change
+    # when unrelated meters enter or leave the sample.
+    return pd.to_numeric(series, errors="coerce").fillna(0.0).clip(0.0, 1.0)
 
 
 def _risk_level(score: float) -> str:
@@ -36,6 +32,33 @@ def _risk_level(score: float) -> str:
         if score < threshold:
             return label
     return "Critical"
+
+
+def risk_level_for(score: float) -> str:
+    return _risk_level(float(score))
+
+
+def composite_risk_score(
+    theft_probability: float | None,
+    anomaly_score: float | None,
+    voltage_irregularity: float | None = None,
+    power_factor_loss: float | None = None,
+    night_usage_ratio: float | None = None,
+) -> float:
+    """Return a stable 0–100 priority score, separate from theft probability."""
+    def bounded(value: float | None) -> float:
+        if value is None:
+            return 0.0
+        numeric = float(value)
+        return float(np.clip(numeric, 0.0, 1.0)) if np.isfinite(numeric) else 0.0
+    operational_context = max(
+        bounded(voltage_irregularity),
+        bounded(power_factor_loss),
+        bounded(night_usage_ratio),
+    )
+    probability = bounded(theft_probability)
+    anomaly = bounded(anomaly_score)
+    return round((0.60 * probability + 0.25 * anomaly + 0.15 * operational_context) * 100.0, 2)
 
 
 def score_meter_risk(dataframe: pd.DataFrame) -> pd.DataFrame:
@@ -49,27 +72,25 @@ def score_meter_risk(dataframe: pd.DataFrame) -> pd.DataFrame:
     anomaly_component = _normalise_series(_series_or_default(frame, "anomaly_score"))
     rf_component = _normalise_series(_series_or_default(frame, "random_forest_probability"))
     boost_component = _normalise_series(_series_or_default(frame, "xgboost_probability"))
-    theft_component = _normalise_series(
-        0.45 * rf_component
-        + 0.55 * boost_component
-        + 0.20 * _normalise_series(_series_or_default(frame, "theft_probability"))
+    model_theft_probability = (
+        0.45 * rf_component + 0.55 * boost_component
+        if "random_forest_probability" in frame and "xgboost_probability" in frame
+        else _series_or_default(frame, "theft_probability")
     )
+    theft_component = _normalise_series(model_theft_probability)
     voltage_component = _normalise_series(_series_or_default(frame, "voltage_irregularity"))
     night_component = _normalise_series(_series_or_default(frame, "night_usage_ratio"))
-
-    weighted_risk = (
-        0.35 * anomaly_component
-        + 0.35 * theft_component
-        + 0.15 * voltage_component
-        + 0.15 * night_component
-    )
+    pf_component = _normalise_series(_series_or_default(frame, "power_factor_loss"))
+    operational_component = pd.concat(
+        [voltage_component, night_component, pf_component], axis=1
+    ).max(axis=1)
+    weighted_risk = 0.60 * theft_component + 0.25 * anomaly_component + 0.15 * operational_component
 
     dominant_factor = pd.DataFrame(
         {
             "anomaly": anomaly_component,
             "theft_probability": theft_component,
-            "voltage_irregularity": voltage_component,
-            "night_usage_ratio": night_component,
+            "operational_context": operational_component,
         }
     ).idxmax(axis=1)
 
@@ -79,8 +100,7 @@ def score_meter_risk(dataframe: pd.DataFrame) -> pd.DataFrame:
         {
             "anomaly": "Anomaly-driven risk",
             "theft_probability": "Theft probability dominated",
-            "voltage_irregularity": "Voltage irregularity dominated",
-            "night_usage_ratio": "High night usage dominated",
+            "operational_context": "Electrical or usage context dominated",
         }
     )
     return frame

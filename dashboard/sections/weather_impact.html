@@ -47,9 +47,9 @@
           <div class="kpi-meta">Mean live humidity across active areas</div>
         </article>
         <article class="kpi-card glass-card">
-          <span class="kpi-label">Rain-Affected Areas</span>
+          <span class="kpi-label">Rain-Affected Areas (30 Days)</span>
           <strong class="kpi-value" id="weatherRainAreas">0</strong>
-          <div class="kpi-meta">Areas with live rainfall above zero</div>
+          <div class="kpi-meta" id="weatherRainMeta">Loading the past 30 days of area weather…</div>
         </article>
         <article class="kpi-card glass-card">
           <span class="kpi-label">Weather-Sensitive Area</span>
@@ -83,11 +83,18 @@
           <div class="insight-list" id="weatherAreaList"></div>
         </article>
       </div>
+
+      <article class="chart-card glass-card mt-3">
+        <h3>Daily Rainfall Across Bengaluru Areas</h3>
+        <p>Current conditions and the past 30 days of weather, summarized as daily precipitation totals.</p>
+        <div class="plot-host" id="weatherHistoryPlot"></div>
+        <div class="kpi-meta mt-2" id="weatherHistoryStatus">Waiting for recent area weather.</div>
+      </article>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-    <script src="../components/core.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-chart-ready'))" src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-plotly-ready'))" src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
     <script src="../components/charts.js"></script>
     <script>
       (function () {
@@ -114,6 +121,8 @@
 
         function render(payload, overview) {
           const liveWeather = payload.live_weather || [];
+          const history = payload.history || [];
+          const historyStatus = payload.history_status || {};
           const scatter = payload.scatter || [];
           const bands = payload.bands || [];
           const regions = overview.region_consumption || [];
@@ -129,12 +138,26 @@
           const averageHumidity = liveWeather.length
             ? liveWeather.reduce((sum, row) => sum + Number(row.humidity || 0), 0) / liveWeather.length
             : 0;
-          const rainyAreas = liveWeather.filter((row) => Number(row.rainfall || 0) > 0).length;
+          const rainfallByArea = new Map();
+          history.forEach((row) => {
+            rainfallByArea.set(row.area, (rainfallByArea.get(row.area) || 0) + Number(row.rainfall || 0));
+          });
+          const rainyAreas = Array.from(rainfallByArea.values()).filter((rainfall) => rainfall > 0).length;
+          const syntheticAreas = liveWeather.filter((row) => row.source === "synthetic" || row.weather_source === "synthetic").length;
           const sensitiveArea = joinedAreas.slice().sort((left, right) => Number(right.demand || 0) - Number(left.demand || 0))[0];
 
           metric("weatherAverageTemp", `${SmartGridDashboard.formatDecimal(averageTemp, 1)} deg C`);
           metric("weatherAverageHumidity", `${SmartGridDashboard.formatDecimal(averageHumidity, 1)}%`);
           metric("weatherRainAreas", SmartGridDashboard.formatNumber(rainyAreas));
+          const weatherSourceNote = historyStatus.status === "synthetic_fallback"
+            ? " Synthetic estimate; live weather could not be reached."
+            : historyStatus.status === "partial"
+              ? " Includes synthetic estimates for areas without observed history."
+              : "";
+          metric("weatherRainMeta", history.length
+            ? `${rainyAreas} of ${historyStatus.area_count || rainfallByArea.size} areas show rain in the past 30 days.${weatherSourceNote}`
+            : (historyStatus.message || (syntheticAreas === liveWeather.length ? "Recent real weather history is unavailable; current conditions are fallback estimates." : "No 30-day weather history is available.")));
+          metric("weatherHistoryStatus", historyStatus.message || "No recent weather history returned.");
           metric("weatherSensitiveArea", sensitiveArea ? sensitiveArea.area : "-");
           metric(
             "weatherSensitiveMeta",
@@ -230,6 +253,28 @@
               yaxis3: { title: "Humidity (%)", anchor: "free", overlaying: "y", side: "left", position: 0.04 },
               legend: { orientation: "h" },
             }
+          );
+
+          const dailyRain = new Map();
+          history.forEach((row) => {
+            const date = String(row.timestamp || "").slice(0, 10);
+            const entry = dailyRain.get(date) || { total: 0, areas: 0 };
+            entry.total += Number(row.rainfall || 0);
+            entry.areas += 1;
+            dailyRain.set(date, entry);
+          });
+          const rainDates = Array.from(dailyRain.keys()).sort();
+          SmartGridCharts.renderPlotly(
+            "weatherHistoryPlot",
+            [{
+              x: rainDates,
+              y: rainDates.map((date) => dailyRain.get(date).total / Math.max(dailyRain.get(date).areas, 1)),
+              type: "scatter",
+              mode: "lines+markers",
+              name: "Average daily rainfall",
+              line: { color: "#38bdf8", width: 2 },
+            }],
+            { xaxis: { title: "Date" }, yaxis: { title: "Average precipitation (mm/day)", rangemode: "tozero" } }
           );
 
           renderAreaList(joinedAreas);

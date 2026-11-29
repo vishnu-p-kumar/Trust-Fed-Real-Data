@@ -98,8 +98,13 @@ def export_sample_outputs(
     }
 
     manifest = {
-        "seed": 42,
-        "description": "Reference outputs exported from the seeded smart-grid simulation.",
+        "description": "API sample outputs generated from the latest scored meter snapshot.",
+        "snapshot_source": "latest_scored_meter_snapshot",
+        "generated_at": pd.Timestamp.utcnow().tz_localize(None).isoformat(),
+        "snapshot_timestamp": latest["timestamp"].max().isoformat()
+        if "timestamp" in latest and hasattr(latest["timestamp"].max(), "isoformat")
+        else str(latest["timestamp"].max()) if "timestamp" in latest else None,
+        "snapshot_meter_count": int(latest["meter_id"].nunique()) if "meter_id" in latest else int(len(latest)),
         "files": [
             "predict_request.json",
             "predict_response.json",

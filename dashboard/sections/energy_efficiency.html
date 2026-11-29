@@ -54,7 +54,7 @@
         <article class="kpi-card glass-card">
           <span class="kpi-label">Average PF Loss</span>
           <strong class="kpi-value" id="efficiencyPfLoss">0.000</strong>
-          <div class="kpi-meta">Power factor loss across rendered meters</div>
+          <div class="kpi-meta">Average loss for meters with reported PF</div>
         </article>
       </div>
 
@@ -91,8 +91,8 @@
       </article>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="../components/core.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-chart-ready'))" src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
     <script src="../components/charts.js"></script>
     <script>
       (function () {
@@ -130,14 +130,12 @@
         function render(payload) {
           const records = payload.records || [];
           const summary = payload.summary || {};
-          const averagePfLoss = records.length
-            ? records.reduce((sum, row) => sum + Number(row.power_factor_loss || 0), 0) / records.length
-            : 0;
+          const averagePfLoss = summary.average_pf_loss;
 
           metric("efficiencyLowCount", SmartGridDashboard.formatNumber(summary.low_efficiency || 0));
           metric("efficiencyAverage", `${SmartGridDashboard.formatDecimal(summary.average_efficiency || 0, 2)}%`);
           metric("efficiencyLosses", SmartGridDashboard.formatKwh(summary.estimated_losses_kwh || 0, 2));
-          metric("efficiencyPfLoss", SmartGridDashboard.formatDecimal(averagePfLoss, 3));
+          metric("efficiencyPfLoss", averagePfLoss == null ? "—" : SmartGridDashboard.formatDecimal(averagePfLoss, 3));
 
           SmartGridCharts.renderHistogram(
             "efficiencyHistogram",

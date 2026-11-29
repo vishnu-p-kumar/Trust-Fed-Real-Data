@@ -20,7 +20,7 @@
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css"
     />
-    <link rel="stylesheet" href="../style.css" />
+    <link rel="stylesheet" href="../style.css?v=2026-11-27-heatmap-reports-v2" />
   </head>
   <body data-theme="dark">
     <section class="dashboard-section">
@@ -82,7 +82,7 @@
         </article>
         <article class="list-card glass-card">
           <h3>Downloadable Artifacts</h3>
-          <p>Generated outputs available to operators and reviewers.</p>
+          <p>Each download is generated from the latest processed meter snapshot when requested.</p>
           <div class="report-links">
             <a class="report-link" id="reportDailyEnergyLink" href="#" target="_blank" rel="noreferrer">
               <i class="bi bi-file-earmark-pdf"></i>
@@ -103,17 +103,23 @@
           </div>
         </article>
       </div>
+      <p id="reportLoadStatus" class="kpi-meta mt-3" role="status" aria-live="polite"></p>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="../components/core.js"></script>
-    <script src="../components/charts.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-chart-ready'))" src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
+    <script src="../components/charts.js?v=2026-11-27-heatmap-reports-v2"></script>
     <script>
       (function () {
         function setArtifactLink(id, path) {
           const element = document.getElementById(id);
           if (element) {
             element.href = `${SmartGridDashboard.getApiBase()}${path}`;
+            element.onclick = () => {
+              const freshUrl = new URL(element.href);
+              freshUrl.searchParams.set("download", String(Date.now()));
+              element.href = freshUrl.toString();
+            };
           }
         }
 
@@ -219,20 +225,28 @@
 
         async function refresh() {
           updateArtifactLinks();
-          const [overview, forecast, drift, theft, efficiency] = await Promise.all([
-            SmartGridDashboard.fetchJson("/overview"),
-            SmartGridDashboard.fetchJson("/forecast"),
-            SmartGridDashboard.fetchJson("/drift-report"),
-            SmartGridDashboard.fetchJson("/theft?limit=20"),
-            SmartGridDashboard.fetchJson("/efficiency?limit=20"),
-          ]);
-          render(overview, forecast, drift, theft, efficiency);
+          const status = document.getElementById("reportLoadStatus");
+          try {
+            const [overview, forecast, drift, theft, efficiency] = await Promise.all([
+              SmartGridDashboard.fetchJson("/overview"),
+              SmartGridDashboard.fetchJson("/forecast"),
+              SmartGridDashboard.fetchJson("/drift-report"),
+              SmartGridDashboard.fetchJson("/theft?limit=20"),
+              SmartGridDashboard.fetchJson("/efficiency?limit=20"),
+            ]);
+            render(overview, forecast, drift, theft, efficiency);
+            status.textContent = overview.summary?.total_meters
+              ? `Report insights updated for ${SmartGridDashboard.formatNumber(overview.summary.total_meters)} meters.`
+              : "Report data loaded; no meter summary is currently available.";
+          } catch (error) {
+            status.textContent = `Reports could not load: ${error.message}`;
+          }
         }
 
         SmartGridDashboard.setupSection({
           name: "reports",
           refresh,
-          interval: 3000,
+          interval: 15000,
           socket(payload) {
             if (payload && payload.overview && payload.forecast && payload.drift && payload.theft && payload.efficiency) {
               render(payload.overview, payload.forecast, payload.drift, payload.theft, payload.efficiency);

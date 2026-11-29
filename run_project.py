@@ -125,7 +125,7 @@ def main() -> None:
             sender_log = (paths.root / "synthetic_meter_sender.log").open("a", encoding="utf-8")
             sender_command = [
                 sys.executable, str(paths.root / "scripts" / "synthetic_live_meter_sender.py"),
-                "--count", os.getenv("SMARTGRID_SYNTHETIC_METER_COUNT", "800"),
+                "--count", os.getenv("SMARTGRID_SYNTHETIC_METER_COUNT", "1500"),
                 "--interval-seconds", os.getenv("SMARTGRID_SYNTHETIC_METER_INTERVAL_SECONDS", "300"),
                 "--backfill-days", os.getenv("SMARTGRID_SYNTHETIC_METER_BACKFILL_DAYS", "30"),
             ]
@@ -136,9 +136,15 @@ def main() -> None:
                 stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            print("Synthetic live telemetry enabled: 800 meters, five-minute cadence.")
+            print(f"Synthetic live telemetry enabled: {os.getenv('SMARTGRID_SYNTHETIC_METER_COUNT', '1500')} meters, six Bengaluru locations, five-minute cadence.")
         try:
-            uvicorn.run("api.main:app", host="127.0.0.1", port=8000, reload=False)
+            uvicorn.run(
+                "api.main:app",
+                host="127.0.0.1",
+                port=8000,
+                reload=True,
+                reload_dirs=[str(paths.root / "api"), str(paths.root / "src")],
+            )
         finally:
             if sender_process is not None:
                 if sender_process.poll() is None:

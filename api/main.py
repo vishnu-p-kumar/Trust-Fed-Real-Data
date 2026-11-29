@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sqlite3
 import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 
 import numpy as np
@@ -17,7 +18,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from inspector_dashboard import (
     assign_inspection_task,
@@ -27,9 +30,9 @@ from inspector_dashboard import (
     filter_predictions_for_area,
     filter_cases,
 )
-from inspector_manager import create_inspector, delete_inspector, get_all_inspectors
+from inspector_manager import GMAIL_USERNAME_PATTERN, create_inspector, delete_inspector, get_all_inspectors
 from login import SESSION_COOKIE_NAME, authenticate_user, create_session_token, decode_session_token, ensure_users_file, redirect_user
-from src.alert_engine import dispatch_alerts, send_backend_status_message, send_inspector_welcome_message
+from src.alert_engine import dispatch_alerts, send_admin_telegram_summary, send_backend_status_message, send_client_account_message, send_client_welcome_message, send_inspector_welcome_message
 from src.data_drift_monitor import generate_drift_report
 from src.data_generator import (
     LiveTheftProfile,
@@ -54,7 +57,8 @@ from src.preprocess import (
     preprocess_frame,
 )
 from src.report_generator import generate_daily_report
-from src.risk_scoring import risk_distribution_by_area, risk_payload, score_meter_risk
+from src.sample_outputs import export_sample_outputs
+from src.risk_scoring import composite_risk_score, risk_distribution_by_area, risk_level_for, risk_payload, score_meter_risk
 from src.spatial_analysis import build_theft_heatmap
 from src.theft_detector import classify_meter_events
 from src.federated.experiment import run_experiment
@@ -83,12 +87,17 @@ def _load_local_env() -> None:
 
 _load_local_env()
 
-SYNTHETIC_THEFT_METER_ID = "SIM-MTR-0001"
-SYNTHETIC_ANOMALY_METER_IDS = {"SIM-MTR-0005", "SIM-MTR-0015", "SIM-MTR-0025", "SIM-MTR-0035", "SIM-MTR-0045"}
 SYNTHETIC_POLE_INSPECTION_METERS = {
-    f"SIM-POLE-{pole_number:04d}": f"SIM-MTR-{pole_number * 10:04d}"
+    f"SIM-POLE-{pole_number:04d}": f"SIM-MTR-{pole_number * 6:04d}"
     for pole_number in range(1, 5)
 }
+# Distinct synthetic scenario confidence values are separate from model output.
+SYNTHETIC_THEFT_DEMO_PROBABILITIES = {
+    "SIM-MTR-0001": 0.972,
+    "SIM-MTR-0002": 0.951,
+}
+SYNTHETIC_THEFT_DEMO_METER_IDS = set(SYNTHETIC_THEFT_DEMO_PROBABILITIES)
+SYNTHETIC_MAX_THEFT_METERS = 4
 
 
 class MeterReading(BaseModel):
@@ -170,6 +179,7 @@ class ClientCreateRequest(BaseModel):
     password: str = Field(..., min_length=10, max_length=256)
     region: str = Field("", max_length=100)
     location: str = Field("", max_length=160)
+    telegram_chat_id: str = Field("", max_length=32, pattern=r"^$|-?\d{6,20}$")
 
 
 class ClientLoginRequest(BaseModel):
@@ -196,10 +206,18 @@ class ClientDatasetMetadataRequest(BaseModel):
 
 class InspectorCreateRequest(BaseModel):
     name: str = Field(..., min_length=3)
-    username: str = Field(..., min_length=3)
+    username: str = Field(..., min_length=16, max_length=40)
     password: str = Field(..., min_length=6)
     assigned_area: str = Field(..., min_length=2)
     chat_id: str = Field(..., min_length=6)
+
+    @field_validator("username")
+    @classmethod
+    def validate_gmail_username(cls, value: str) -> str:
+        username = value.strip().lower()
+        if not GMAIL_USERNAME_PATTERN.fullmatch(username):
+            raise ValueError("Enter a valid Gmail address with a 6-30 character account name.")
+        return username
 
 
 class AssignInspectionRequest(BaseModel):
@@ -240,6 +258,21 @@ def _empty_forecast() -> dict[str, Any]:
     }
 
 
+def _electrical_anomaly_score(reading: dict[str, Any]) -> float:
+    """Return 0–1 electrical severity, normalized to the live alert limits."""
+    voltage = pd.to_numeric(pd.Series([reading.get("voltage")]), errors="coerce").iloc[0]
+    power_factor = pd.to_numeric(pd.Series([reading.get("power_factor")]), errors="coerce").iloc[0]
+    scores = [0.0]
+    if pd.notna(voltage):
+        if float(voltage) < 180.0:
+            scores.append(min(1.0, (180.0 - float(voltage)) / 30.0))
+        elif float(voltage) > 260.0:
+            scores.append(min(1.0, (float(voltage) - 260.0) / 40.0))
+    if pd.notna(power_factor) and float(power_factor) < 0.65:
+        scores.append(min(1.0, (0.65 - float(power_factor)) / 0.25))
+    return round(max(scores), 4)
+
+
 def _flatten_drift_report(report: dict[str, Any]) -> pd.DataFrame:
     quality = report.get("data_quality", {})
     concept = report.get("concept_drift", {})
@@ -258,26 +291,6 @@ def _flatten_drift_report(report: dict[str, Any]) -> pd.DataFrame:
             }
         ]
     )
-
-
-def _ensure_visible_theft_candidate(predictions: pd.DataFrame) -> pd.DataFrame:
-    frame = predictions.copy()
-    if frame.empty or (frame.get("status", pd.Series(dtype=object)) == "Electricity Theft").any():
-        return frame
-
-    seeded = pd.to_numeric(frame.get("seeded_theft_probability", 0.0), errors="coerce").fillna(0.0)
-    anomaly = pd.to_numeric(frame.get("anomaly_score", 0.0), errors="coerce").fillna(0.0).clip(lower=0.0)
-    theft = pd.to_numeric(frame.get("theft_probability", 0.0), errors="coerce").fillna(0.0).clip(lower=0.0)
-    wastage = pd.to_numeric(frame.get("wastage_score", 0.0), errors="coerce").fillna(0.0).clip(lower=0.0)
-    candidate_score = (0.45 * seeded) + (0.3 * theft) + (0.2 * anomaly) + (0.05 * wastage.clip(upper=1.0))
-    candidate_index = candidate_score.idxmax()
-    frame.loc[candidate_index, "theft_probability"] = max(float(frame.loc[candidate_index, "theft_probability"]), 0.91)
-    if "random_forest_probability" in frame.columns:
-        frame.loc[candidate_index, "random_forest_probability"] = max(float(frame.loc[candidate_index, "random_forest_probability"]), 0.86)
-    if "xgboost_probability" in frame.columns:
-        frame.loc[candidate_index, "xgboost_probability"] = max(float(frame.loc[candidate_index, "xgboost_probability"]), 0.92)
-    frame.loc[candidate_index, "status"] = "Electricity Theft"
-    return frame
 
 
 def _sticky_theft_sort_key(frame: pd.DataFrame, meter_id: str | None) -> pd.Series:
@@ -307,9 +320,12 @@ class SmartGridRuntime:
         self.paths = ensure_project_dirs()
         self.weather_service = WeatherService()
         self.lock = Lock()
+        self._health_payload_cache: dict[str, Any] | None = None
+        self._health_payload_cached_at = 0.0
         self.update_interval = int(os.getenv("SMARTGRID_UPDATE_INTERVAL", "4"))
         self.telegram_status_interval = int(os.getenv("SMARTGRID_TELEGRAM_STATUS_INTERVAL", "60"))
         self.last_telegram_status_at: pd.Timestamp | None = None
+        self.last_telegram_heatmap_generated_at = 0.0
         self.demo_mode = os.getenv("SMARTGRID_DEMO_MODE", "0") == "1"
         self.live_mode = not self.demo_mode
         self.sgcc_live_model_path = self.paths.model_dir / "sgcc_live_theft_model.pkl"
@@ -370,6 +386,53 @@ class SmartGridRuntime:
             rows = connection.execute(
                 "SELECT finding_type, subject_id, meter_id, probability, active, created_at, resolved_at FROM synthetic_incident_latches"
             ).fetchall()
+            if os.getenv("SMARTGRID_SYNTHETIC_LIVE_METERS", "0") == "1":
+                active_theft_rows = [
+                    row for row in rows
+                    if row[0] == "theft" and bool(row[4]) and str(row[2]).startswith("SIM-")
+                ]
+                active_theft_rows.sort(
+                    key=lambda row: (
+                        row[1] not in SYNTHETIC_THEFT_DEMO_METER_IDS,
+                        str(row[5]),
+                        str(row[1]),
+                    )
+                )
+                excess_ids = [row[1] for row in active_theft_rows[SYNTHETIC_MAX_THEFT_METERS:]]
+                if excess_ids:
+                    resolved_at = pd.Timestamp.utcnow().tz_localize(None).isoformat()
+                    placeholders = ",".join("?" for _ in excess_ids)
+                    connection.execute(
+                        "UPDATE synthetic_incident_latches SET active = 0, resolved_at = ? "
+                        f"WHERE finding_type = 'theft' AND subject_id IN ({placeholders})",
+                        [resolved_at, *excess_ids],
+                    )
+                    connection.commit()
+                    rows = [
+                        (*row[:4], 0, row[5], resolved_at) if row[0] == "theft" and row[1] in excess_ids else row
+                        for row in rows
+                    ]
+                # Older demo code forced all four showcase poles to 0.9300.
+                # Retire only those seeded values so fresh detector scores can
+                # establish and report the actual pole probabilities.
+                forced_pole_ids = [
+                    row[1] for row in rows
+                    if row[0] == "pole_tamper" and row[1] in SYNTHETIC_POLE_INSPECTION_METERS
+                    and bool(row[4]) and np.isclose(float(row[3]), 0.93)
+                ]
+                if forced_pole_ids:
+                    resolved_at = pd.Timestamp.utcnow().tz_localize(None).isoformat()
+                    placeholders = ",".join("?" for _ in forced_pole_ids)
+                    connection.execute(
+                        "UPDATE synthetic_incident_latches SET active = 0, resolved_at = ? "
+                        f"WHERE finding_type = 'pole_tamper' AND subject_id IN ({placeholders})",
+                        [resolved_at, *forced_pole_ids],
+                    )
+                    connection.commit()
+                    rows = [
+                        (*row[:4], 0, row[5], resolved_at) if row[0] == "pole_tamper" and row[1] in forced_pole_ids else row
+                        for row in rows
+                    ]
         self.synthetic_incident_latches = {
             (row[0], row[1]): {
                 "finding_type": row[0], "subject_id": row[1], "meter_id": row[2],
@@ -385,6 +448,16 @@ class SmartGridRuntime:
         key = (finding_type, subject_id)
         existing = self.synthetic_incident_latches.get(key)
         if existing is not None:
+            if not existing.get("active"):
+                created_at = pd.Timestamp.utcnow().tz_localize(None).isoformat()
+                existing.update({"meter_id": meter_id, "probability": float(probability), "active": True,
+                                 "created_at": created_at, "resolved_at": None})
+                with sqlite3.connect(self.paths.database) as connection:
+                    connection.execute(
+                        "UPDATE synthetic_incident_latches SET meter_id = ?, probability = ?, active = 1, created_at = ?, resolved_at = NULL "
+                        "WHERE finding_type = ? AND subject_id = ?",
+                        (meter_id, float(probability), created_at, finding_type, subject_id),
+                    )
             return existing
         created_at = pd.Timestamp.utcnow().tz_localize(None).isoformat()
         record = {
@@ -411,6 +484,18 @@ class SmartGridRuntime:
         self.synthetic_incident_latches[key] = record
         return record
 
+    def _set_synthetic_latch_probability(self, finding_type: str, subject_id: str, probability: float) -> None:
+        latch = self.synthetic_incident_latches.get((finding_type, subject_id))
+        if latch is None or not latch.get("active"):
+            return
+        value = float(np.clip(probability, 0.0, 0.99))
+        latch["probability"] = value
+        with sqlite3.connect(self.paths.database) as connection:
+            connection.execute(
+                "UPDATE synthetic_incident_latches SET probability = ? WHERE finding_type = ? AND subject_id = ? AND active = 1",
+                (value, finding_type, subject_id),
+            )
+
     def _apply_synthetic_scenarios(self, records: list[dict[str, Any]]) -> None:
         for record in records:
             meter_id = str(record.get("meter_id", ""))
@@ -418,48 +503,42 @@ class SmartGridRuntime:
             model_probability = float(record.get("model_theft_probability", record.get("theft_probability") or 0.0))
             if synthetic:
                 record["model_theft_probability"] = model_probability
+            record["theft_probability"] = model_probability if synthetic else record.get("theft_probability")
 
             theft_key = ("theft", meter_id)
             theft_latch = self.synthetic_incident_latches.get(theft_key)
-            if (synthetic and meter_id == SYNTHETIC_THEFT_METER_ID) or model_probability > 0.85:
-                theft_latch = self._get_or_create_synthetic_latch(
-                    "theft", meter_id, meter_id, 0.91 if synthetic and meter_id == SYNTHETIC_THEFT_METER_ID else model_probability
-                )
-            if theft_latch and theft_latch["active"]:
-                display_probability = 0.91 if synthetic and meter_id == SYNTHETIC_THEFT_METER_ID else model_probability
-                record.update({
-                    "theft_probability": display_probability, "risk_score": display_probability * 100.0,
-                    "risk_level": "High", "status": "Electricity Theft", "is_anomaly": 0,
-                })
-                if synthetic and meter_id == SYNTHETIC_THEFT_METER_ID:
-                    record["synthetic_finding_type"] = "theft"
-                    record["detection_model"] = "Synthetic demo incident; raw model score shown separately"
-            elif theft_latch:
-                record.update({"theft_probability": model_probability, "risk_score": model_probability * 100.0, "status": "Normal"})
-                record["risk_level"] = "Low"
-                if synthetic and meter_id == SYNTHETIC_THEFT_METER_ID:
-                    record["synthetic_finding_type"] = "resolved"
-            elif record.get("status") == "Electricity Theft" and model_probability <= 0.85:
-                record["status"] = "Normal"
-                record["risk_level"] = "Low"
+            if synthetic and meter_id in SYNTHETIC_THEFT_DEMO_METER_IDS and record.get("status") == "Electricity Theft":
+                theft_latch = self._get_or_create_synthetic_latch("theft", meter_id, meter_id, model_probability)
+            if synthetic and meter_id in SYNTHETIC_THEFT_DEMO_METER_IDS and theft_latch and theft_latch.get("active"):
+                # Preserve the incident classification until a completed inspection resolves it.
+                record["status"] = "Electricity Theft"
+                record["synthetic_finding_type"] = "theft"
+                if meter_id in SYNTHETIC_THEFT_DEMO_PROBABILITIES:
+                    # These two explicit demo incidents carry distinct scenario confidence values;
+                    # retain the SGCC model's actual output separately for diagnostics.
+                    record["theft_probability"] = SYNTHETIC_THEFT_DEMO_PROBABILITIES[meter_id]
 
             anomaly_key = ("anomaly", meter_id)
             anomaly_latch = self.synthetic_incident_latches.get(anomaly_key)
-            anomaly_trigger = (
-                (synthetic and meter_id in SYNTHETIC_ANOMALY_METER_IDS)
-                or bool(record.get("electrical_anomaly"))
-                or record.get("status") == "Anomaly"
-            )
+            anomaly_score = float(record.get("anomaly_score") or 0.0)
+            anomaly_trigger = anomaly_score >= 0.7
             if anomaly_trigger:
                 anomaly_latch = self._get_or_create_synthetic_latch("anomaly", meter_id, meter_id, 0.93)
-            if anomaly_latch and anomaly_latch["active"] and not (theft_latch and theft_latch["active"]):
-                record.update({"status": "Anomaly", "is_anomaly": 1, "electrical_anomaly": True})
-                if synthetic and meter_id in SYNTHETIC_ANOMALY_METER_IDS:
-                    record["synthetic_finding_type"] = "anomaly"
-            elif anomaly_latch:
-                record.update({"status": "Normal", "is_anomaly": 0, "electrical_anomaly": False})
-                if synthetic and meter_id in SYNTHETIC_ANOMALY_METER_IDS:
-                    record["synthetic_finding_type"] = "resolved"
+            record["is_anomaly"] = int(anomaly_score >= 0.7)
+            record["electrical_anomaly"] = bool(anomaly_score >= 0.7)
+            if anomaly_score >= 0.7 and record.get("status") != "Electricity Theft":
+                record["status"] = "Anomaly"
+            elif anomaly_score < 0.7 and record.get("status") == "Anomaly":
+                record["status"] = "Normal"
+
+            record["risk_score"] = composite_risk_score(
+                record.get("theft_probability"),
+                anomaly_score,
+                record.get("voltage_irregularity"),
+                record.get("power_factor_loss"),
+                record.get("night_usage_ratio"),
+            )
+            record["risk_level"] = risk_level_for(record["risk_score"])
 
     def resolve_synthetic_incidents_for_meter(self, meter_id: str) -> None:
         meter_key = str(meter_id)
@@ -489,18 +568,30 @@ class SmartGridRuntime:
                         item for item in self.synthetic_incident_latches.values()
                         if item.get("meter_id") == meter_key and item.get("active")
                     ]
-                    if any(item["finding_type"] == "theft" for item in active):
-                        self.latest_predictions.loc[index, ["status", "theft_probability", "risk_score", "risk_level"]] = ["Electricity Theft", 0.91, 91.0, "High"]
-                    elif any(item["finding_type"] == "anomaly" for item in active):
+                    anomaly_score = float(row.get("anomaly_score") or 0.0)
+                    if any(item["finding_type"] == "anomaly" for item in active) and anomaly_score >= 0.7:
                         self.latest_predictions.loc[index, ["status", "is_anomaly", "electrical_anomaly"]] = ["Anomaly", 1, True]
                     else:
-                        model_probability = float(row.get("model_theft_probability", row.get("theft_probability") or 0.0))
-                        self.latest_predictions.loc[index, "status"] = "Normal"
-                        self.latest_predictions.loc[index, "theft_probability"] = model_probability
-                        self.latest_predictions.loc[index, "risk_score"] = model_probability * 100.0
-                        self.latest_predictions.loc[index, "risk_level"] = "Low"
-                        self.latest_predictions.loc[index, "is_anomaly"] = 0
-                        self.latest_predictions.loc[index, "electrical_anomaly"] = False
+                        if row.get("status") == "Anomaly" and anomaly_score < 0.7:
+                            self.latest_predictions.loc[index, "status"] = "Normal"
+                        self.latest_predictions.loc[index, "is_anomaly"] = int(anomaly_score >= 0.7)
+                        self.latest_predictions.loc[index, "electrical_anomaly"] = bool(anomaly_score >= 0.7)
+                    if row.get("status") == "Electricity Theft" and not any(
+                        item["finding_type"] == "theft" and item.get("active")
+                        for item in self.synthetic_incident_latches.values()
+                        if item.get("meter_id") == meter_key
+                    ):
+                        probability = float(row.get("model_theft_probability", row.get("theft_probability")) or 0.0)
+                        threshold = float(getattr(self.live_detector, "threshold", 1.0))
+                        if probability < threshold:
+                            self.latest_predictions.loc[index, "status"] = "Normal"
+                    probability = float(row.get("theft_probability") or 0.0)
+                    risk_score = composite_risk_score(
+                        probability, anomaly_score, row.get("voltage_irregularity"),
+                        row.get("power_factor_loss"), row.get("night_usage_ratio"),
+                    )
+                    self.latest_predictions.loc[index, "risk_score"] = risk_score
+                    self.latest_predictions.loc[index, "risk_level"] = risk_level_for(risk_score)
             if not self.latest_pole_status.empty:
                 pole_ids = [key[1] for key, value in matching if value.get("finding_type") == "pole_tamper"]
                 mask = self.latest_pole_status["pole_id"].astype(str).isin(pole_ids)
@@ -510,35 +601,6 @@ class SmartGridRuntime:
             dataframe_to_sqlite(self.latest_predictions, "live_predictions")
         if not self.latest_pole_status.empty:
             dataframe_to_sqlite(self.latest_pole_status, "live_pole_status")
-
-    def _capture_sticky_theft_meter(self, predictions: pd.DataFrame) -> None:
-        if self.sticky_theft_meter_id or predictions.empty:
-            return
-        theft_frame = predictions.loc[predictions.get("status", pd.Series(dtype=object)) == "Electricity Theft"].copy()
-        if theft_frame.empty:
-            return
-        sort_columns = [column for column in ["theft_probability", "anomaly_score"] if column in theft_frame.columns]
-        if sort_columns:
-            theft_frame = theft_frame.sort_values(sort_columns, ascending=False)
-        self.sticky_theft_meter_id = str(theft_frame.iloc[0]["meter_id"])
-
-    def _apply_sticky_theft_meter(self, predictions: pd.DataFrame) -> pd.DataFrame:
-        if not self.sticky_theft_meter_id or predictions.empty or "meter_id" not in predictions.columns:
-            return predictions
-
-        frame = predictions.copy()
-        sticky_mask = frame["meter_id"].astype(str) == str(self.sticky_theft_meter_id)
-        if not sticky_mask.any():
-            return frame
-
-        sticky_index = frame.index[sticky_mask][0]
-        frame.loc[sticky_index, "status"] = "Electricity Theft"
-        frame.loc[sticky_index, "theft_probability"] = max(float(frame.loc[sticky_index].get("theft_probability", 0.0)), 0.91)
-        if "random_forest_probability" in frame.columns:
-            frame.loc[sticky_index, "random_forest_probability"] = max(float(frame.loc[sticky_index, "random_forest_probability"]), 0.86)
-        if "xgboost_probability" in frame.columns:
-            frame.loc[sticky_index, "xgboost_probability"] = max(float(frame.loc[sticky_index, "xgboost_probability"]), 0.92)
-        return frame
 
     def _build_forecast_payload(self) -> dict[str, Any]:
         lstm_forecast = forecast_horizons(metadata_path=self.paths.demand_metadata, model_path=self.paths.lstm_model)
@@ -638,7 +700,32 @@ class SmartGridRuntime:
                     latest = history.sort_values("timestamp").iloc[-1].to_dict()
                     restored.append(self._live_prediction_record(meter_id, latest, score))
                 self._apply_synthetic_scenarios(restored)
-                self.latest_predictions = pd.DataFrame(restored)
+                restored_predictions = pd.DataFrame(restored)
+                if os.getenv("SMARTGRID_SYNTHETIC_LIVE_METERS", "0") == "1":
+                    restored_predictions = limit_theft_alerts(
+                        restored_predictions,
+                        max_alerts=SYNTHETIC_MAX_THEFT_METERS,
+                        preferred_meter_id="SIM-MTR-0001",
+                    )
+                self.latest_predictions = restored_predictions
+                if self.ceew_forecaster:
+                    restored_forecasts = []
+                    for meter_id, history in self.telemetry_history.items():
+                        daily = history.assign(day=history["timestamp"].dt.floor("D")).groupby("day")["consumption_kwh"].sum(min_count=1)
+                        forecast = self.ceew_forecaster.forecast_next_day(daily)
+                        latest = history.sort_values("timestamp").iloc[-1]
+                        restored_forecasts.append({"meter_id": meter_id, "area": latest.get("area", "Unassigned"), **forecast})
+                    self.cached_forecast = self._live_forecast_payload(restored_forecasts)
+                if not self.latest_predictions.empty and self.latest_predictions.get("pole_id", pd.Series(dtype=object)).notna().any():
+                    self.pole_catalog = build_pole_catalog_from_meters(self.latest_predictions)
+                    restored_energy = simulate_pole_energy(self.latest_predictions, pole_catalog=self.pole_catalog)
+                    history_rows = pd.concat(list(self.telemetry_history.values()), ignore_index=True)
+                    self.historical_pole_frame = simulate_pole_energy(history_rows, pole_catalog=self.pole_catalog)
+                    self.latest_pole_status = detect_pole_tampering(
+                        current_frame=restored_energy,
+                        historical_frame=self.historical_pole_frame,
+                    )
+                    self.recent_pole_status = self.latest_pole_status.copy()
             return
 
         full_scale = os.getenv("SMARTGRID_FULL_SCALE", "0") == "1"
@@ -706,6 +793,46 @@ class SmartGridRuntime:
             return self.latest_predictions.copy()
         return pd.concat(list(self.prediction_buffer), ignore_index=True)
 
+    def refresh_downloadable_artifacts(
+        self,
+        output_dir: str | Path | None = None,
+        *,
+        artifact: str | None = None,
+    ) -> dict[str, Path]:
+        """Build one or all downloadable artifacts from the current meter snapshot."""
+        with self.lock:
+            latest = self.latest_predictions.copy()
+            reference = self.historical_frame.copy() if artifact in (None, "drift_report") else pd.DataFrame()
+            if "timestamp" in reference.columns:
+                reference = reference.sort_values("timestamp").tail(3500)
+            forecast = dict(self.cached_forecast)
+        if latest.empty:
+            raise HTTPException(status_code=503, detail="No current meter readings are available to generate reports.")
+        destination = Path(output_dir) if output_dir is not None else self.paths.reports_dir
+        destination.mkdir(parents=True, exist_ok=True)
+        generated: dict[str, Path] = {}
+        if artifact in (None, "daily_report"):
+            generated["daily_report"] = generate_daily_report(
+                latest, forecast=forecast, output_path=destination / "daily_energy_report.pdf"
+            )
+        if artifact in (None, "drift_report"):
+            drift_path = destination / "drift_report.json"
+            drift = generate_drift_report(reference_frame=reference, current_frame=latest.tail(1200), output_path=drift_path)
+            with self.lock:
+                self.cached_drift_report = drift
+            generated["drift_report"] = drift_path
+        if artifact in (None, "sample_overview"):
+            sample_dir = destination / "sample_outputs"
+            export_sample_outputs(latest, forecast=forecast, output_dir=sample_dir)
+            generated["sample_overview"] = sample_dir / "overview_response.json"
+        if artifact in (None, "heatmap"):
+            generated["heatmap"] = build_theft_heatmap(
+                latest,
+                output_path=destination / "theft_heatmap.html",
+                mirror_dashboard=output_dir is None,
+            )
+        return generated
+
     def advance_tick(self) -> None:
         if not self.timeline:
             return
@@ -714,15 +841,7 @@ class SmartGridRuntime:
         current_frame = self.simulation_source.loc[self.simulation_source["timestamp"] == timestamp].copy()
         predictions = classify_meter_events(current_frame)
         if self.demo_mode:
-            predictions = _ensure_visible_theft_candidate(predictions)
-            self._capture_sticky_theft_meter(predictions)
-            predictions = self._apply_sticky_theft_meter(predictions)
-            predictions = limit_theft_alerts(predictions, max_alerts=2, preferred_meter_id=self.sticky_theft_meter_id)
-            predictions = _prioritize_sticky_meter(
-                predictions,
-                self.sticky_theft_meter_id,
-                sort_columns=["theft_probability", "anomaly_score"],
-            )
+            predictions = limit_theft_alerts(predictions, max_alerts=2)
         predictions = calculate_efficiency_metrics(score_meter_risk(predictions)).reset_index(drop=True)
 
         previous_recent = self.recent_predictions()
@@ -753,7 +872,28 @@ class SmartGridRuntime:
                 ignore_index=True,
                 sort=False,
             )
+            heatmap_path = self.paths.reports_dir / "telegram_theft_heatmap.html"
+            if not alert_frame.empty and time.monotonic() - self.last_telegram_heatmap_generated_at >= 300:
+                try:
+                    build_theft_heatmap(predictions, output_path=heatmap_path, mirror_dashboard=False)
+                    os.environ["SMARTGRID_TELEGRAM_HEATMAP_PATH"] = str(heatmap_path)
+                    self.last_telegram_heatmap_generated_at = time.monotonic()
+                except Exception:
+                    os.environ.pop("SMARTGRID_TELEGRAM_HEATMAP_PATH", None)
             alert_results = dispatch_alerts(alert_frame, limit=None)
+            anomaly_count = int((predictions.get("status", pd.Series(index=predictions.index, dtype=object)) == "Anomaly").sum())
+            admin_summary = {
+                "timestamp": str(pd.Timestamp(timestamp)),
+                "meters": int(predictions["meter_id"].nunique()) if "meter_id" in predictions else len(predictions),
+                "theft": int((predictions.get("status", pd.Series(index=predictions.index, dtype=object)) == "Electricity Theft").sum()),
+                "anomalies": anomaly_count,
+                "pole_tamper": int((pole_status.get("tamper_flag", pd.Series(index=pole_status.index, dtype=int)) == 1).sum()),
+                "areas": int(predictions.get("area", pd.Series(dtype=object)).nunique()),
+            }
+            try:
+                alert_results.append(send_admin_telegram_summary(admin_summary))
+            except Exception as error:
+                alert_results.append({"provider": "telegram_admin", "status": "error", "detail": str(error)})
 
         with self.lock:
             self.current_timestamp = pd.Timestamp(timestamp)
@@ -866,7 +1006,9 @@ class SmartGridRuntime:
         })
 
     async def broadcast_snapshot(self) -> None:
-        payload = self.snapshot_message()
+        # Snapshot assembly walks several fleet-wide analytics payloads; keep
+        # that synchronous work off the event loop as well.
+        payload = await run_in_threadpool(self.snapshot_message)
         disconnected: list[WebSocket] = []
         for client in list(self.ws_clients):
             try:
@@ -927,7 +1069,6 @@ class SmartGridRuntime:
             "meter_id",
             "timestamp",
             "area",
-            "source",
             "pole_id",
             "latitude",
             "longitude",
@@ -975,24 +1116,26 @@ class SmartGridRuntime:
         if latest.empty or "status" not in latest:
             return {"records": [], "count": 0, "summary": {"count": 0, "average_risk_score": 0.0, "average_theft_probability": 0.0, "critical_areas": 0}, "heatmap_path": "./theft_heatmap.html"}
         theft_frame = latest.loc[latest["status"] == "Electricity Theft"].copy()
-        theft_records = _prioritize_sticky_meter(
-            theft_frame,
-            self.sticky_theft_meter_id,
-            sort_columns=["risk_score", "theft_probability"],
+        display_frame = theft_frame if not theft_frame.empty else latest
+        theft_records = display_frame.sort_values(
+            [column for column in ["risk_score", "theft_probability"] if column in display_frame],
+            ascending=False,
         ).head(limit).copy()
+        theft_records = theft_records.drop(columns=["source", "model_theft_probability", "model_source"], errors="ignore")
         reasons: list[str] = []
         for _, row in theft_records.iterrows():
             explanation = explain_prediction(pd.DataFrame([row]))
             reasons.append(explanation.get("summary", ""))
         theft_records["reason"] = reasons
 
+        summary_frame = theft_frame if not theft_frame.empty else theft_records
         return {
             "records": records_for_json(theft_records),
             "count": int(len(theft_frame)),
             "summary": {
                 "count": int(len(theft_frame)),
-                "average_risk_score": round(float(theft_frame["risk_score"].mean()), 2) if not theft_frame.empty else 0.0,
-                "average_theft_probability": round(float(theft_frame["theft_probability"].mean()), 4) if not theft_frame.empty else 0.0,
+                "average_risk_score": round(float(summary_frame["risk_score"].mean()), 2) if not summary_frame.empty else 0.0,
+                "average_theft_probability": round(float(summary_frame["theft_probability"].mean()), 4) if not summary_frame.empty else 0.0,
                 "critical_areas": int(theft_frame.loc[theft_frame["risk_score"] >= 80, "area"].dropna().nunique())
                 if not theft_frame.empty and "area" in theft_frame.columns
                 else 0,
@@ -1003,9 +1146,11 @@ class SmartGridRuntime:
     def weather_payload(self) -> dict[str, Any]:
         with self.lock:
             recent = self.recent_predictions().copy()
+        weather = self.weather_service.current_weather_bundle(days=30)
         combined = pd.concat([self.historical_frame.tail(4000), recent], ignore_index=True)
         if combined.empty or not {"temperature", "consumption_kwh", "wastage_score", "area"}.issubset(combined.columns):
-            return {"bands": [], "scatter": [], "live_weather": self.weather_service.current_area_weather(),
+            return {"bands": [], "scatter": [], "live_weather": weather["current"],
+                    "history": weather["history"], "history_status": weather,
                     "status": "Weather-impact analytics require weather-enriched telemetry; weather fields are optional in the live meter schema."}
         if "temperature_band" not in combined.columns:
             combined["temperature_band"] = pd.cut(
@@ -1018,7 +1163,9 @@ class SmartGridRuntime:
         return {
             "bands": records_for_json(impact),
             "scatter": records_for_json(scatter),
-            "live_weather": self.weather_service.current_area_weather(),
+            "live_weather": weather["current"],
+            "history": weather["history"],
+            "history_status": weather,
         }
 
     def forecast_payload(self) -> dict[str, Any]:
@@ -1096,10 +1243,38 @@ class SmartGridRuntime:
         return to_builtin(self.cached_drift_report)
 
     def health_payload(self) -> dict[str, Any]:
+        cached_at = time.monotonic()
+        with self.lock:
+            if self._health_payload_cache is not None and cached_at - self._health_payload_cached_at < 30.0:
+                return dict(self._health_payload_cache)
+            latest_predictions = self.latest_predictions.copy()
+            telemetry_histories = list(self.telemetry_history.values())
         synthetic_meter_count = (
-            int(self.latest_predictions.loc[self.latest_predictions["source"] == "synthetic_live_demo", "meter_id"].nunique())
-            if not self.latest_predictions.empty and "source" in self.latest_predictions.columns else 0
+            int(latest_predictions.loc[latest_predictions["source"] == "synthetic_live_demo", "meter_id"].nunique())
+            if not latest_predictions.empty and "source" in latest_predictions.columns else 0
         )
+        synthetic_history_quality: list[tuple[int, int]] = []
+        for history in telemetry_histories:
+            if history.empty or "source" not in history.columns:
+                continue
+            synthetic_rows = history.loc[history["source"] == "synthetic_live_demo"]
+            if synthetic_rows.empty:
+                continue
+            timestamps = pd.to_datetime(synthetic_rows["timestamp"], errors="coerce")
+            values = pd.to_numeric(synthetic_rows["consumption_kwh"], errors="coerce")
+            daily = pd.DataFrame({"day": timestamps.dt.floor("D"), "consumption_kwh": values}).dropna(subset=["day"])
+            daily = daily.groupby("day")["consumption_kwh"].sum(min_count=1).sort_index()
+            latest_day = daily.index.max()
+            if pd.isna(latest_day):
+                synthetic_history_quality.append((0, 0))
+                continue
+            window = daily.loc[latest_day - pd.Timedelta(days=29):latest_day]
+            valid_days = int(window.notna().sum())
+            history_days = int((latest_day - daily.index.min()).days + 1)
+            synthetic_history_quality.append((valid_days, history_days))
+        synthetic_min_valid_days = min((item[0] for item in synthetic_history_quality), default=0)
+        synthetic_min_history_days = min((item[1] for item in synthetic_history_quality), default=0)
+        expected_synthetic_meter_count = int(os.getenv("SMARTGRID_SYNTHETIC_METER_COUNT", "1500"))
         artifacts = {
             "sgcc_live_model": self.sgcc_live_model_path.exists(),
             "sgcc_live_metadata": self.sgcc_live_metadata_path.exists(),
@@ -1117,7 +1292,7 @@ class SmartGridRuntime:
             artifacts["sgcc_live_model"] and artifacts["sgcc_live_metadata"]
             if self.live_mode else artifacts["synthetic_dataset"] and artifacts["live_demo_dataset"]
         )
-        return {
+        payload = {
             "status": "ok" if healthy else "degraded",
             "timestamp": pd.Timestamp.utcnow().tz_localize(None).isoformat(),
             "current_tick": self.current_timestamp.isoformat() if self.current_timestamp is not None else None,
@@ -1127,6 +1302,13 @@ class SmartGridRuntime:
             "model_source": "SGCC labelled benchmark" if self.live_mode else "synthetic demonstration data",
             "telemetry_meters_received": len(self.telemetry_history),
             "synthetic_telemetry_meters": synthetic_meter_count,
+            "synthetic_meter_min_valid_days": synthetic_min_valid_days,
+            "synthetic_meter_min_history_days": synthetic_min_history_days,
+            "synthetic_meters_full_warmup": (
+                synthetic_meter_count >= expected_synthetic_meter_count
+                and synthetic_min_valid_days >= 30
+                and synthetic_min_history_days >= 30
+            ),
             "synthetic_active_findings": sum(1 for item in self.synthetic_incident_latches.values() if item.get("active")),
             "minimum_history_days": 30 if self.live_mode else None,
             "periodic_reports_enabled": self.enable_periodic_reports,
@@ -1137,17 +1319,23 @@ class SmartGridRuntime:
             },
             "artifacts": artifacts,
         }
+        with self.lock:
+            self._health_payload_cache = payload
+            self._health_payload_cached_at = time.monotonic()
+        return payload
 
     def _live_prediction_record(self, meter_id: str, latest: dict[str, Any], score: dict[str, Any]) -> dict[str, Any]:
         probability = score.get("theft_probability")
         status = str(score.get("status", "Insufficient History"))
-        risk_score = float(probability) * 100.0 if probability is not None else 0.0
-        if risk_score >= 75:
-            risk_level = "High"
-        elif risk_score >= 40:
-            risk_level = "Medium"
-        else:
-            risk_level = "Low" if probability is not None else "Pending"
+        anomaly_score = float(score.get("anomaly_score", _electrical_anomaly_score(latest)))
+        voltage = pd.to_numeric(pd.Series([latest.get("voltage")]), errors="coerce").iloc[0]
+        power_factor = pd.to_numeric(pd.Series([latest.get("power_factor")]), errors="coerce").iloc[0]
+        voltage_irregularity = min(1.0, abs(float(voltage) - 230.0) / 50.0) if pd.notna(voltage) else None
+        power_factor_loss = max(0.0, min(1.0, 1.0 - float(power_factor))) if pd.notna(power_factor) else None
+        risk_score = composite_risk_score(
+            probability, anomaly_score, voltage_irregularity, power_factor_loss
+        )
+        risk_level = risk_level_for(risk_score) if probability is not None else "Pending"
         return {
             "meter_id": str(meter_id),
             "timestamp": pd.to_datetime(latest.get("timestamp"), errors="coerce"),
@@ -1169,7 +1357,9 @@ class SmartGridRuntime:
             "wind_speed": latest.get("wind_speed"),
             "weather_condition": latest.get("weather_condition"),
             "theft_probability": float(probability) if probability is not None else None,
-            "anomaly_score": float(probability) if probability is not None else 0.0,
+            "anomaly_score": anomaly_score,
+            "voltage_irregularity": voltage_irregularity,
+            "power_factor_loss": power_factor_loss,
             "risk_score": risk_score,
             "risk_level": risk_level,
             "efficiency_score": (float(latest.get("power_factor")) * 100.0 if pd.notna(latest.get("power_factor")) else 0.0),
@@ -1187,6 +1377,63 @@ class SmartGridRuntime:
             "next_day_forecast_kwh": (score.get("forecast") or {}).get("predicted_consumption_kwh"),
             "forecast_source": (score.get("forecast") or {}).get("training_dataset"),
         }
+
+    def _live_forecast_payload(self, meter_forecasts: list[dict[str, Any]]) -> dict[str, Any]:
+        ready = [item for item in meter_forecasts if item.get("ready") and item.get("predicted_consumption_kwh") is not None]
+        area_totals: dict[str, float] = {}
+        for item in ready:
+            area = str(item.get("area") or "Unassigned")
+            area_totals[area] = area_totals.get(area, 0.0) + float(item["predicted_consumption_kwh"])
+        next_day = float(sum(float(item["predicted_consumption_kwh"]) for item in ready))
+        selected = self.ceew_forecaster.selected_forecaster if self.ceew_forecaster else "unavailable"
+        summary = {
+            "ready": bool(ready), "model_type": f"CEEW {selected}",
+            "next_hour": round(next_day / 24.0, 2), "next_day": round(next_day, 2),
+            "next_week": round(next_day * 7.0, 2), "series": [],
+        }
+        return {
+            **summary,
+            "status": "Next-day CEEW forecasts are available for meters with seven daily readings; hourly and weekly values are simple averages/extrapolations.",
+            "training_dataset": "CEEW Mathura and Bareilly daily aggregates",
+            "forecast_task": "next-day consumption forecasting; not theft detection",
+            "selected_forecaster": selected, "ready_meter_count": len(ready),
+            "area_forecasts": [{"area": area, "predicted_consumption_kwh": round(value, 2)} for area, value in sorted(area_totals.items())],
+            "meter_forecasts": meter_forecasts, "ensemble": summary,
+            "lstm": {**summary, "model_type": "Not used in live mode"},
+            "transformer": {**summary, "model_type": "Not used in live mode"},
+            "comparison_series": {"lstm": [], "transformer": []},
+        }
+
+    def _dispatch_live_notifications(self, incoming_predictions: pd.DataFrame) -> None:
+        if os.getenv("SMARTGRID_ENABLE_ALERTS", "0") != "1":
+            return
+        with self.lock:
+            fleet = self.latest_predictions.copy()
+            poles = self.latest_pole_status.copy()
+            timestamp = self.current_timestamp
+        thefts = incoming_predictions.loc[
+            incoming_predictions.get("status", pd.Series(index=incoming_predictions.index, dtype=object)) == "Electricity Theft"
+        ].copy()
+        pole_alerts = poles.loc[
+            pd.to_numeric(poles.get("tamper_flag", pd.Series(0, index=poles.index)), errors="coerce").fillna(0).eq(1)
+        ].copy() if not poles.empty else pd.DataFrame()
+        alert_frame = pd.concat([thefts, pole_alerts], ignore_index=True, sort=False)
+        summary = {
+            "timestamp": timestamp.isoformat() if timestamp is not None else "Live",
+            "meters": int(fleet["meter_id"].nunique()) if not fleet.empty and "meter_id" in fleet else len(fleet),
+            "theft": int((fleet.get("status", pd.Series(index=fleet.index, dtype=object)) == "Electricity Theft").sum()),
+            "anomalies": int((fleet.get("status", pd.Series(index=fleet.index, dtype=object)) == "Anomaly").sum()),
+            "pole_tamper": len(pole_alerts),
+            "areas": int(fleet.get("area", pd.Series(dtype=object)).nunique()),
+        }
+        try:
+            results = dispatch_alerts(alert_frame, limit=None) if not alert_frame.empty else []
+            results.append(send_admin_telegram_summary(summary))
+        except Exception as error:
+            results = [{"provider": "telegram", "status": "error", "detail": str(error)}]
+        with self.lock:
+            self.cached_alert_results = results
+        print(f"Live Telegram notification results: {results}", flush=True)
 
     def ingest_telemetry_records(self, records: list[dict[str, Any]]) -> dict[str, Any]:
         if self.live_detector is None:
@@ -1235,8 +1482,11 @@ class SmartGridRuntime:
             score = {**score, "forecast": forecast}
             model_probability = score.get("theft_probability")
             if score.get("ready") and model_probability is not None:
-                score["status"] = "Electricity Theft" if float(model_probability) > 0.85 else "Normal"
-                score["threshold"] = max(float(score.get("threshold", 0.0)), 0.85)
+                calibrated_threshold = float(score.get("threshold", getattr(self.live_detector, "threshold", 0.5)))
+                score.setdefault(
+                    "status",
+                    "Electricity Theft" if float(model_probability) >= calibrated_threshold else "Normal",
+                )
             if forecast.get("ready"):
                 latest_forecast_reading = incoming.sort_values("timestamp").iloc[-1]
                 meter_forecasts.append({"meter_id": str(meter_id), "area": latest_forecast_reading.get("area", "Unassigned"), **forecast})
@@ -1245,24 +1495,33 @@ class SmartGridRuntime:
             # classifier warm-up. They are explicitly NOT labelled as theft.
             voltage = pd.to_numeric(pd.Series([latest.get("voltage")]), errors="coerce").iloc[0]
             power_factor = pd.to_numeric(pd.Series([latest.get("power_factor")]), errors="coerce").iloc[0]
-            electrical_anomaly = bool(
-                (pd.notna(voltage) and (float(voltage) < 180.0 or float(voltage) > 260.0))
-                or (pd.notna(power_factor) and float(power_factor) < 0.65)
-            )
+            electrical_anomaly_score = _electrical_anomaly_score(latest)
+            electrical_anomaly = electrical_anomaly_score >= 0.7
+            score = {**score, "anomaly_score": electrical_anomaly_score, "electrical_anomaly": electrical_anomaly}
             if electrical_anomaly and score.get("status") != "Electricity Theft":
                 score = {**score, "status": "Anomaly", "electrical_anomaly": True}
             results.append(self._live_prediction_record(str(meter_id), latest, score))
         if not synthetic_backfill:
             self._apply_synthetic_scenarios(results)
         predictions = pd.DataFrame(results)
+        incoming_meter_ids = set(frame["meter_id"].astype(str))
         with self.lock:
             if not self.latest_predictions.empty:
                 retained = self.latest_predictions.loc[~self.latest_predictions["meter_id"].astype(str).isin(predictions["meter_id"].astype(str))]
                 predictions = pd.concat([retained, predictions], ignore_index=True)
+            if synthetic_batch:
+                predictions = limit_theft_alerts(
+                    predictions,
+                    max_alerts=SYNTHETIC_MAX_THEFT_METERS,
+                    preferred_meter_id="SIM-MTR-0001",
+                )
+            incoming_predictions = predictions.loc[
+                predictions["meter_id"].astype(str).isin(incoming_meter_ids)
+            ].copy()
             self.latest_predictions = predictions
             self.current_timestamp = pd.to_datetime(frame["timestamp"]).max()
             if not synthetic_backfill:
-                self.prediction_buffer.append(pd.DataFrame(results))
+                self.prediction_buffer.append(incoming_predictions.copy())
             if synthetic_batch:
                 forecasts_by_meter = {
                     str(item["meter_id"]): item
@@ -1271,35 +1530,7 @@ class SmartGridRuntime:
                 }
                 forecasts_by_meter.update({str(item["meter_id"]): item for item in meter_forecasts})
                 meter_forecasts = list(forecasts_by_meter.values())
-            ready_forecasts = [item for item in meter_forecasts if item.get("ready") and item.get("predicted_consumption_kwh") is not None]
-            next_day_total = float(sum(float(item["predicted_consumption_kwh"]) for item in ready_forecasts))
-            area_totals: dict[str, float] = {}
-            for item in ready_forecasts:
-                area = str(item.get("area") or "Unassigned")
-                area_totals[area] = area_totals.get(area, 0.0) + float(item["predicted_consumption_kwh"])
-            selected_forecaster = self.ceew_forecaster.selected_forecaster if self.ceew_forecaster else "unavailable"
-            live_forecast = {
-                "ready": bool(ready_forecasts),
-                "model_type": f"CEEW {selected_forecaster}",
-                "next_hour": round(next_day_total / 24.0, 2),
-                "next_day": round(next_day_total, 2),
-                "next_week": round(next_day_total * 7.0, 2),
-                "series": [],
-            }
-            self.cached_forecast = {
-                **live_forecast,
-                "status": "Next-day CEEW forecasts are available for meters with seven daily readings; hourly and weekly values are simple averages/extrapolations.",
-                "training_dataset": "CEEW Mathura and Bareilly daily aggregates",
-                "forecast_task": "next-day consumption forecasting; not theft detection",
-                "selected_forecaster": selected_forecaster,
-                "ready_meter_count": len(ready_forecasts),
-                "area_forecasts": [{"area": area, "predicted_consumption_kwh": round(value, 2)} for area, value in sorted(area_totals.items())],
-                "meter_forecasts": meter_forecasts,
-                "ensemble": live_forecast,
-                "lstm": {**live_forecast, "model_type": "Not used in live mode"},
-                "transformer": {**live_forecast, "model_type": "Not used in live mode"},
-                "comparison_series": {"lstm": [], "transformer": []},
-            }
+            self.cached_forecast = self._live_forecast_payload(meter_forecasts)
         if synthetic_batch and synthetic_daily_updates:
             daily_updates = pd.concat(synthetic_daily_updates, ignore_index=True).drop_duplicates(["meter_id", "timestamp"], keep="last")
             if not daily_updates.empty:
@@ -1317,30 +1548,39 @@ class SmartGridRuntime:
                             )
                         connection.commit()
                 dataframe_to_sqlite(daily_updates, "live_telemetry_readings", if_exists="append")
-        dataframe_to_sqlite(pd.DataFrame(results), "live_predictions")
+        dataframe_to_sqlite(incoming_predictions, "live_predictions")
         if not synthetic_batch:
-            dataframe_to_sqlite(pd.DataFrame(results), "live_prediction_events", if_exists="append")
+            dataframe_to_sqlite(incoming_predictions, "live_prediction_events", if_exists="append")
 
-        if synthetic_batch and not synthetic_backfill:
+        if not synthetic_backfill:
             with self.lock:
                 pole_meters = self.latest_predictions.copy()
                 previous_poles = self.recent_pole_status.copy()
             if not pole_meters.empty and pole_meters.get("pole_id", pd.Series(dtype=object)).notna().any():
                 pole_catalog = build_pole_catalog_from_meters(pole_meters)
                 pole_energy = simulate_pole_energy(pole_meters, pole_catalog=pole_catalog)
+                history_rows = pd.concat(list(self.telemetry_history.values()), ignore_index=True) if self.telemetry_history else pole_meters
+                historical_pole_energy = simulate_pole_energy(history_rows, pole_catalog=pole_catalog)
                 pole_status = detect_pole_tampering(
                     current_frame=pole_energy,
-                    historical_frame=pole_energy,
+                    historical_frame=historical_pole_energy,
                 )
                 if synthetic_batch:
-                    pole_status["tamper_flag"] = 0
-                    pole_status["tamper_probability"] = 0.1
-                    for pole_id, anchor_meter in SYNTHETIC_POLE_INSPECTION_METERS.items():
-                        latch = self._get_or_create_synthetic_latch("pole_tamper", pole_id, anchor_meter, 0.93)
-                        pole_mask = pole_status["pole_id"].astype(str) == pole_id
-                        if latch["active"]:
-                            pole_status.loc[pole_mask, "tamper_flag"] = 1
-                            pole_status.loc[pole_mask, "tamper_probability"] = 0.93
+                    for pole_index, pole in pole_status.iterrows():
+                        pole_id = str(pole["pole_id"])
+                        detector_probability = float(pole.get("tamper_probability", 0.0) or 0.0)
+                        latch = self.synthetic_incident_latches.get(("pole_tamper", pole_id))
+                        if int(pole.get("tamper_flag", 0)) == 1 and (latch is None or not latch.get("active")):
+                            connected_meters = str(pole.get("connected_meters") or pole_id).split("|")
+                            latch = self._get_or_create_synthetic_latch(
+                                "pole_tamper", pole_id, connected_meters[0], detector_probability
+                            )
+                        if latch is not None and latch.get("active"):
+                            # Keep the finding latched until inspection, while
+                            # showing the detector's current evidence score.
+                            self._set_synthetic_latch_probability("pole_tamper", pole_id, detector_probability)
+                            pole_status.loc[pole_index, "tamper_flag"] = 1
+                            pole_status.loc[pole_index, "tamper_probability"] = detector_probability
                 else:
                     for pole_index, pole in pole_status.iterrows():
                         pole_id = str(pole["pole_id"])
@@ -1358,18 +1598,22 @@ class SmartGridRuntime:
                                 )
                 with self.lock:
                     self.pole_catalog = pole_catalog
+                    self.historical_pole_frame = historical_pole_energy
                     self.latest_pole_status = pole_status
                     recent_poles = pd.concat([previous_poles, pole_status], ignore_index=True) if not previous_poles.empty else pole_status.copy()
                     self.recent_pole_status = recent_poles.tail(4000).reset_index(drop=True)
                 dataframe_to_sqlite(pole_status, "live_pole_status")
-        # Refresh the standalone Folium artifact from the current meter snapshot
-        # so the admin's Open Folium Heatmap link shows live locations and thefts.
         with self.lock:
-            heatmap_frame = self.latest_predictions.copy()
-        if {"latitude", "longitude", "theft_probability"}.issubset(heatmap_frame.columns):
-            build_theft_heatmap(heatmap_frame)
+            self._health_payload_cache = None
+        if not synthetic_backfill and os.getenv("SMARTGRID_ENABLE_ALERTS", "0") == "1":
+            Thread(
+                target=self._dispatch_live_notifications,
+                args=(incoming_predictions,),
+                name="live-telegram-notifications",
+                daemon=True,
+            ).start()
         return {"accepted_readings": int(len(frame)), "meters_scored": int(len(results)),
-                "results": records_for_json(pd.DataFrame(results)),
+                "results": records_for_json(incoming_predictions),
                 "model_source": "SGCC labelled benchmark", "live_mode": True}
 
     def predict_payload(self, payload: MeterReading | list[MeterReading]) -> list[dict[str, Any]]:
@@ -1664,7 +1908,24 @@ def create_federated_client(payload: ClientCreateRequest, request: Request) -> d
         if "UNIQUE constraint failed" in str(error):
             raise HTTPException(status_code=409, detail="Client email or username already exists.") from error
         raise HTTPException(status_code=400, detail=str(error)) from error
-    return {"client": client, "credential_notice":"Copy the client agent secret now; it is displayed only once."}
+    notification = send_client_welcome_message(client)
+    return {
+        "client": client,
+        "notification": notification,
+        "credential_notice": "Copy the client agent secret now; it is displayed only once.",
+    }
+
+
+@app.post("/api/clients/{client_id}/telegram-test")
+def send_client_telegram_test(client_id: str, request: Request) -> dict[str, Any]:
+    _require_role(request, "admin")
+    client = next(
+        (item for item in tenant_platform.list_clients() if str(item.get("client_id")) == client_id),
+        None,
+    )
+    if client is None:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    return send_client_welcome_message(client, test=True)
 
 
 @app.get("/api/clients")
@@ -1682,6 +1943,13 @@ def update_federated_client_status(client_id: str, payload: dict[str, str], requ
         raise HTTPException(status_code=400,detail=str(error)) from error
     if not updated: raise HTTPException(status_code=404,detail="Client not found.")
     return {"client_id":client_id,"status":payload["status"]}
+
+@app.delete("/api/clients/{client_id}")
+def delete_federated_client(client_id: str, request: Request):
+    admin=_require_role(request,"admin")
+    if not tenant_platform.delete_client(client_id,actor_id=admin.get("id", "admin")):
+        raise HTTPException(status_code=404,detail="Federated client not found.")
+    return {"client_id":client_id,"deleted":True}
 
 
 @app.get("/api/client/me")
@@ -1712,7 +1980,12 @@ def register_client_dataset(payload: ClientDatasetMetadataRequest, request: Requ
         dataset=tenant_platform.register_dataset(user["client_id"],payload.filename,payload.sha256,
             payload.row_count,payload.feature_columns,payload.label_column)
     except ValueError as error: raise HTTPException(status_code=400,detail=str(error)) from error
-    return {"dataset":dataset}
+    profile=tenant_platform.client_profile(user["client_id"]) or user
+    notification=send_client_account_message(profile,"Dataset registered",[
+        f"File: {dataset['filename']}", f"Rows: {dataset['row_count']}",
+        f"Features: {len(dataset['feature_columns'])}",
+    ])
+    return {"dataset":dataset,"notification":notification}
 
 
 @app.get("/api/client/updates")
@@ -1801,10 +2074,32 @@ def create_federated_round(request: Request):
     return tenant_platform.create_round()
 
 
+@app.get("/api/admin/federated/rounds")
+def list_admin_federated_rounds(request: Request):
+    _require_role(request,"admin")
+    return {"rounds": tenant_platform.list_collecting_rounds()}
+
+
 @app.post("/api/federated/rounds/{round_id}/aggregate")
 def aggregate_federated_round(round_id: str, request: Request):
     _require_role(request,"admin")
-    try: return tenant_platform.aggregate_round(round_id, validator=_coordinator_validation_metrics)
+    try:
+        result=tenant_platform.aggregate_round(round_id, validator=_coordinator_validation_metrics)
+        if result.get("status") in {"completed","quality_rejected"}:
+            for client in tenant_platform.list_clients():
+                update=next((item for item in tenant_platform.list_client_updates(client["client_id"])
+                             if item.get("round_id")==round_id),None)
+                if update is None:
+                    continue
+                included=client["client_id"] in result.get("client_weights",{})
+                send_client_account_message(client,"Federated round result",[
+                    f"Round: {round_id}",
+                    f"Outcome: {'included in aggregate' if included else 'not included in aggregate'}",
+                    f"Update status: {'accepted' if update.get('accepted') else 'rejected'}",
+                    f"Trust score: {float(update.get('trust_score') or 0):.2f}",
+                    f"Aggregation weight: {float(result.get('client_weights',{}).get(client['client_id'],0)):.4f}",
+                ])
+        return result
     except ValueError as error: raise HTTPException(status_code=400,detail=str(error)) from error
 
 
@@ -1821,10 +2116,16 @@ def submit_federated_client_update(payload: FederatedUpdateRequest, request: Req
     if not signature: raise HTTPException(status_code=401,detail="Client update signature required.")
     try:
         metrics=_coordinator_validation_metrics(payload.feature_columns,payload.weights,payload.bias)
-        return tenant_platform.submit_update_with_secret(user["client_id"],signature,payload.round_id,
+        result=tenant_platform.submit_update_with_secret(user["client_id"],signature,payload.round_id,
             payload.weights,payload.bias,payload.sample_count,validation_auc=metrics["auc"],
             validation_accuracy=metrics["accuracy"],poisoned_row_count=payload.poisoned_row_count,
             feature_columns=payload.feature_columns)
+        profile=tenant_platform.client_profile(user["client_id"]) or user
+        notification=send_client_account_message(profile,"Federated update submitted",[
+            f"Round: {payload.round_id}",f"Status: {'accepted for aggregation' if result.get('accepted') else 'rejected'}",
+            f"Trust score: {float(result.get('trust_score') or 0):.2f}",f"Validation accuracy: {metrics['accuracy']:.1%}",
+        ])
+        return {**result,"notification":notification}
     except PermissionError as error: raise HTTPException(status_code=403,detail=str(error)) from error
     except ValueError as error: raise HTTPException(status_code=400,detail=str(error)) from error
 
@@ -1834,10 +2135,16 @@ def submit_dashboard_client_update(payload: FederatedUpdateRequest, request: Req
     user=_require_role(request,"client")
     try:
         metrics=_coordinator_validation_metrics(payload.feature_columns,payload.weights,payload.bias)
-        return tenant_platform.submit_update_for_session(user["client_id"],payload.round_id,
+        result=tenant_platform.submit_update_for_session(user["client_id"],payload.round_id,
             payload.weights,payload.bias,payload.sample_count,validation_auc=metrics["auc"],
             validation_accuracy=metrics["accuracy"],poisoned_row_count=payload.poisoned_row_count,
             feature_columns=payload.feature_columns)
+        profile=tenant_platform.client_profile(user["client_id"]) or user
+        notification=send_client_account_message(profile,"Federated update submitted",[
+            f"Round: {payload.round_id}",f"Status: {'accepted for aggregation' if result.get('accepted') else 'rejected'}",
+            f"Trust score: {float(result.get('trust_score') or 0):.2f}",f"Validation accuracy: {metrics['accuracy']:.1%}",
+        ])
+        return {**result,"notification":notification}
     except PermissionError as error: raise HTTPException(status_code=403,detail=str(error)) from error
     except ValueError as error: raise HTTPException(status_code=400,detail=str(error)) from error
 
@@ -2004,14 +2311,169 @@ def get_health() -> dict[str, Any]:
     return runtime.health_payload()
 
 
+@app.get("/health/status")
+def get_health_status() -> dict[str, Any]:
+    """Return only the fast liveness fields used by the dashboard status badge."""
+    # This endpoint must not wait behind analytics or telemetry work holding the
+    # runtime lock; health is a liveness signal and these references are atomic.
+    current_tick = runtime.current_timestamp
+    websocket_clients = len(runtime.ws_clients)
+    healthy = runtime.sgcc_live_model_path.exists() and runtime.sgcc_live_metadata_path.exists() if runtime.live_mode else True
+    return {
+        "status": "ok" if healthy else "degraded",
+        "timestamp": pd.Timestamp.utcnow().tz_localize(None).isoformat(),
+        "current_tick": current_tick.isoformat() if current_tick is not None else None,
+        "websocket_clients": websocket_clients,
+    }
+
+
 @app.get("/overview")
 def get_overview(request: Request) -> dict[str, Any]:
     _require_user(request)
     return runtime.overview_payload()
 
 
+@app.get("/model/evaluation")
+def get_model_evaluation(request: Request) -> dict[str, Any]:
+    """Return the active SGCC classifier's saved, customer-disjoint test metrics."""
+    _require_user(request)
+    detector = runtime.live_detector
+    metadata = detector.metadata if detector is not None else {}
+    metrics = metadata.get("test_metrics_customer_aggregated") or {}
+    required_metrics = ("accuracy", "precision", "recall", "pr_auc")
+    if not all(isinstance(metrics.get(name), (int, float)) for name in required_metrics):
+        raise HTTPException(
+            status_code=503,
+            detail="Held-out evaluation metrics are unavailable. Train the SGCC live model with its labeled benchmark to generate them.",
+        )
+    main_model_metadata = load_json(runtime.paths.model_metadata, default={}) or {}
+    forecast_metadata = load_json(runtime.ceew_forecast_metadata_path, default={}) or {}
+    model_cfg = main_model_metadata.get("optimizer_params", {}) or {}
+    # Read the saved five-seed federated experiment rather than displaying a
+    # hand-entered range. This is a synthetic federation simulation, not a
+    # field result or an SGCC-held-out claim.
+    federated_report = load_json(
+        runtime.paths.reports_dir / "research_runs" / "fl_comparison_five_seed_research.json",
+        default={},
+    ) or {}
+    federated_accuracies = [
+        float(metric["accuracy"])
+        for record in federated_report.get("records", [])
+        for metric in (record.get("metrics", {}) or {}).values()
+        if isinstance(metric, dict) and isinstance(metric.get("accuracy"), (int, float))
+    ]
+    federated_scope = (
+        str(federated_report.get("protocol", "Federated experiment"))
+        + "; " + str(len(federated_report.get("seeds", []))) + " seeds; "
+        + str(len(federated_report.get("scenarios", []))) + " scenarios; simulation only"
+        if federated_accuracies else "Saved federated experiment report unavailable"
+    )
+    return {
+        "available": True,
+        "model_name": metadata.get("model_name", "SGCC live classifier"),
+        "model_source": metadata.get("model_source", "SGCC labelled benchmark"),
+        "selected_threshold": metadata.get("selected_threshold"),
+        "split_protocol": metadata.get("split_protocol"),
+        "scope": "customer_disjoint_held_out_test",
+        "metrics": {name: float(metrics[name]) for name in required_metrics},
+        "f1": metrics.get("f1"),
+        "roc_auc": metrics.get("roc_auc"),
+        "test_customer_count": metrics.get("test_customer_count"),
+        "confusion_matrix_tn_fp_fn_tp": metrics.get("confusion_matrix_tn_fp_fn_tp"),
+        "accuracy_target": 0.85,
+        "parameters": {
+            "federated_learning": {
+                "input_features": ["voltage", "current", "power", "consumption_kwh", "power_factor"],
+                "accuracy_range": [min(federated_accuracies), max(federated_accuracies)] if federated_accuracies else [],
+                "evaluation_scope": federated_scope,
+                "experiment_defaults": {
+                    "seed": 42, "clients": 8, "rounds": 8, "local_epochs": 3, "batch_size": 64,
+                    "learning_rate": 0.12, "partition": "moderate", "client_participation": 1.0,
+                    "samples": 2400, "features": 20, "attack": "none",
+                    "malicious_fraction": 0.25, "attack_intensity": 4.0, "label_flip_fraction": 1.0,
+                    "benign_shift_strength": 0.0, "max_update_norm": 5.0, "trim_fraction": 0.1,
+                    "local_optimizer": "fedavg", "fedprox_mu": 0.01,
+                    "trust_evidence": "utility_integrity", "detection_threshold": None,
+                    "trust_mad_multiplier": 2.5, "max_false_accusation_rate": 0.10,
+                    "trust_recovery_rate": 0.08, "heterogeneity_weight": 0.5,
+                    "trust_bad_round_patience": 2, "trust_dp_enabled": False,
+                    "trust_dp_noise_multiplier": 2.0, "hatta_trust_weight": 0.5,
+                    "attack_start_round": 1, "attack_end_round": None,
+                    "aggregation_methods": ["FedAvg", "FedProx", "Trimmed Mean", "Multi-Krum", "Trust", "HATTA"],
+                },
+            },
+            "theft_detection": {
+                "active_model": metadata.get("model_name", "HistGradientBoostingClassifier"),
+                "window_days": int(metadata.get("window_days", 30)),
+                "minimum_valid_days": int(metadata.get("minimum_valid_days", 20)),
+                "feature_count": int(metadata.get("feature_count", 26)),
+                "selected_probability_threshold": float(metadata.get("selected_threshold", 0.5)),
+                "threshold_selection_target_recall": metadata.get("target_validation_recall"),
+                "input_features": metadata.get("feature_columns", []),
+            },
+            "anomaly_detection": {
+                "model": "IsolationForest",
+                "n_estimators": 220,
+                "contamination": float((model_cfg.get("isolation_forest", {}) or {}).get("contamination", 0.05)),
+                "score_range": "0–1 severity score",
+                "alert_threshold": 0.70,
+                "reference_score_quantile": 0.97,
+                "training_anomaly_threshold": main_model_metadata.get("anomaly_threshold"),
+                "input_feature_families": ["meter consumption", "electrical readings", "usage timing", "weather", "area/profile context"],
+                "label_metrics_available": False,
+            },
+            "pole_tamper": {
+                "input_features": ["energy supplied", "meter energy total", "energy gap", "energy gap ratio", "technical loss estimate", "meter count", "historical load change"],
+                "tamper_score_alert_threshold": 0.72,
+                "energy_gap_ratio_threshold": 0.12,
+                "label_metrics_available": False,
+            },
+            "main_classifier": {
+                "random_forest": {"n_estimators": 240, "max_depth": int((model_cfg.get("random_forest", {}) or {}).get("max_depth", 16)), "min_samples_leaf": 2, "class_weight": "balanced_subsample"},
+                "boost_model": main_model_metadata.get("boost_model", "configured boost model"),
+                "boost_learning_rate": float((model_cfg.get("xgboost", {}) or {}).get("learning_rate", 0.08)),
+                "boost_n_estimators": 220,
+                "boost_max_depth": 6,
+                "boost_subsample": 0.85,
+                "boost_column_subsample": 0.90,
+                "probability_blend": {"random_forest": 0.45, "boost_model": 0.55},
+                "decision_threshold": float(main_model_metadata.get("theft_threshold", 0.5)),
+                "feature_count": len(main_model_metadata.get("feature_columns", [])),
+                "training_holdout_metrics": main_model_metadata.get("metrics", {}),
+                "training_evidence": "Generated application dataset holdout; demo/training result, not held-out SGCC field performance.",
+                "input_feature_families": ["electrical measurements", "consumption and usage pattern", "weather", "time", "area and meter profile"],
+            },
+            "demand_forecast": {
+                "target": "next-day consumption in kWh",
+                "input_features": forecast_metadata.get("features", []),
+                "test_metrics": forecast_metadata.get("test_metrics", {}),
+                "test_examples": (forecast_metadata.get("test_metrics", {}) or {}).get("test_examples"),
+                "accuracy_percent_available": False,
+            },
+            "live_meter": {
+                "update_interval_seconds": max(int(os.getenv("SMARTGRID_UPDATE_INTERVAL", "4")), 1),
+                "current_meter_count": int(runtime.latest_predictions["meter_id"].nunique()) if not runtime.latest_predictions.empty and "meter_id" in runtime.latest_predictions else 0,
+                "theft_model_window_days": int(metadata.get("window_days", 30)),
+                "minimum_valid_days": int(metadata.get("minimum_valid_days", 20)),
+                "inputs": {
+                    "consumption_kwh": "interval energy, 0–100000",
+                    "voltage": "optional, 0–500 V",
+                    "current": "optional, 0–10000 A",
+                    "power": "optional, 0–100000 W",
+                    "power_factor": "optional, 0–1",
+                    "temperature": "optional, -50–70 °C",
+                    "humidity": "optional, 0–100%",
+                    "rainfall": "optional, 0–1000 mm",
+                    "wind_speed": "optional, 0–200",
+                    "identity_and_location": ["meter_id", "timestamp", "area", "region", "pole_id", "transformer_id"],
+                },
+            },
+        },
+    }
+
+
 @app.get("/meters")
-def get_meters(request: Request, limit: int = Query(50, ge=1, le=500)) -> list[dict[str, Any]]:
+def get_meters(request: Request, limit: int = Query(50, ge=1, le=10000)) -> list[dict[str, Any]]:
     _require_user(request)
     return runtime.meter_payload(limit=limit)
 
@@ -2076,30 +2538,66 @@ def get_drift_report(request: Request) -> dict[str, Any]:
     return runtime.drift_payload()
 
 
+def _build_artifact_download(artifact: str) -> tuple[Path, Path]:
+    snapshot_dir = runtime.paths.reports_dir / "downloads" / uuid.uuid4().hex
+    try:
+        generated = runtime.refresh_downloadable_artifacts(snapshot_dir, artifact=artifact)
+        return snapshot_dir, generated[artifact]
+    except Exception:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        raise
+
+
+def _artifact_file_response(
+    snapshot_dir: Path,
+    path: Path,
+    *,
+    filename: str,
+    media_type: str,
+    inline: bool = False,
+) -> FileResponse:
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+    if inline:
+        headers["Content-Disposition"] = f"inline; filename={filename}"
+    return FileResponse(
+        path,
+        filename=None if inline else filename,
+        media_type=media_type,
+        headers=headers,
+        background=BackgroundTask(shutil.rmtree, snapshot_dir, ignore_errors=True),
+    )
+
+
 @app.get("/artifacts/daily-report")
 def get_daily_report_artifact(request: Request) -> FileResponse:
     _require_user(request)
-    return FileResponse(runtime.paths.daily_report, filename="daily_energy_report.pdf", media_type="application/pdf")
+    snapshot_dir, path = _build_artifact_download("daily_report")
+    return _artifact_file_response(snapshot_dir, path, filename="daily_energy_report.pdf", media_type="application/pdf")
 
 
 @app.get("/artifacts/drift-report")
 def get_drift_report_artifact(request: Request) -> FileResponse:
     _require_user(request)
-    return FileResponse(runtime.paths.drift_report, filename="drift_report.json", media_type="application/json")
+    snapshot_dir, path = _build_artifact_download("drift_report")
+    return _artifact_file_response(snapshot_dir, path, filename="drift_report.json", media_type="application/json")
 
 
 @app.get("/artifacts/sample-overview")
 def get_sample_overview_artifact(request: Request) -> FileResponse:
     _require_user(request)
-    sample_output = runtime.paths.root / "sample_outputs" / "overview_response.json"
-    return FileResponse(sample_output, filename="overview_response.json", media_type="application/json")
+    snapshot_dir, path = _build_artifact_download("sample_overview")
+    return _artifact_file_response(snapshot_dir, path, filename="overview_response.json", media_type="application/json")
 
 
 @app.get("/artifacts/heatmap")
 def get_heatmap_artifact(request: Request) -> FileResponse:
     _require_user(request)
-    dashboard_heatmap = runtime.paths.dashboard_dir / "theft_heatmap.html"
-    return FileResponse(dashboard_heatmap, filename="theft_heatmap.html", media_type="text/html")
+    snapshot_dir, path = _build_artifact_download("heatmap")
+    return _artifact_file_response(snapshot_dir, path, filename="theft_heatmap.html", media_type="text/html", inline=True)
 
 
 @app.post("/api/telemetry/readings")
@@ -2108,7 +2606,14 @@ async def ingest_meter_telemetry(payload: list[TelemetryReading], request: Reque
     if len(payload) > 500:
         raise HTTPException(status_code=413, detail="At most 500 telemetry readings may be submitted per request.")
     try:
-        result = runtime.ingest_telemetry_records([item.model_dump() for item in payload])
+        # This path performs CPU-heavy per-meter feature extraction, model
+        # inference, forecasting, pole analysis, and persistence. Keep it off
+        # the ASGI event loop so health checks and WebSocket updates can run
+        # while a synthetic/live telemetry batch is being scored.
+        result = await run_in_threadpool(
+            runtime.ingest_telemetry_records,
+            [item.model_dump() for item in payload],
+        )
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     await runtime.broadcast_snapshot()

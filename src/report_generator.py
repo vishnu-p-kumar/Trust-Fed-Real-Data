@@ -23,9 +23,24 @@ def generate_daily_report(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     latest = predictions.sort_values("timestamp").groupby("meter_id", as_index=False).tail(1) if not predictions.empty else predictions
+    snapshot_timestamp = "Unavailable"
+    if not latest.empty and "timestamp" in latest.columns:
+        parsed_timestamps = pd.to_datetime(latest["timestamp"], errors="coerce")
+        if parsed_timestamps.notna().any():
+            snapshot_timestamp = parsed_timestamps.max().isoformat()
     overview = build_overview_snapshot(latest)
     region = aggregate_region_consumption(latest).head(8)
-    weather = aggregate_weather_impact(predictions.tail(4000))
+    weather_frame = predictions.tail(4000).copy()
+    if "temperature_band" not in weather_frame and "temperature" in weather_frame:
+        weather_frame["temperature_band"] = pd.cut(
+            pd.to_numeric(weather_frame["temperature"], errors="coerce"),
+            bins=[-float("inf"), 18, 24, 30, 36, float("inf")],
+            labels=["Cool", "Mild", "Warm", "Hot", "Extreme"],
+        )
+    for column, default in (("wastage_score", 0.0), ("humidity", 0.0)):
+        if column not in weather_frame:
+            weather_frame[column] = default
+    weather = aggregate_weather_impact(weather_frame)
     theft = latest.loc[latest.get("status", pd.Series(dtype=object)) == "Electricity Theft"].head(10)
     forecast = forecast or {"next_hour": 0.0, "next_day": 0.0, "next_week": 0.0}
 
@@ -36,6 +51,7 @@ def generate_daily_report(
         axes[0, 0].axis("off")
         summary_lines = [
             f"Generated: {pd.Timestamp.utcnow().tz_localize(None).isoformat()}",
+            f"Data snapshot: {snapshot_timestamp}",
             f"Active meters: {overview['active_meters']}",
             f"Anomalies: {overview['anomalies']}",
             f"Theft alerts: {overview['theft']}",

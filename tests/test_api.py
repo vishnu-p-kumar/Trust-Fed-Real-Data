@@ -12,6 +12,27 @@ from api import main as api_main
 from src.preprocess import build_overview_snapshot
 
 
+def test_live_electrical_anomaly_score_is_normalized_to_alert_limits() -> None:
+    score = api_main._electrical_anomaly_score({"voltage": 171.22, "power_factor": 0.615})
+    assert score == pytest.approx((180.0 - 171.22) / 30.0, abs=1e-4)
+    assert api_main._electrical_anomaly_score({"voltage": 230.0, "power_factor": 0.95}) == 0.0
+
+
+def test_live_demo_flags_only_severity_at_or_above_0_7_and_preserves_model_probability(monkeypatch) -> None:
+    runtime = api_main.SmartGridRuntime()
+    monkeypatch.setattr(runtime, "_get_or_create_synthetic_latch", lambda *_args: {"active": True})
+    records = [
+        {"meter_id": "SIM-MTR-1", "source": "synthetic_live_demo", "model_theft_probability": 0.31,
+         "theft_probability": 0.91, "anomaly_score": 0.699, "status": "Anomaly"},
+        {"meter_id": "SIM-MTR-2", "source": "synthetic_live_demo", "model_theft_probability": 0.31,
+         "theft_probability": 0.91, "anomaly_score": 0.7, "status": "Normal"},
+    ]
+    runtime._apply_synthetic_scenarios(records)
+    assert [row["theft_probability"] for row in records] == [0.31, 0.31]
+    assert [row["is_anomaly"] for row in records] == [0, 1]
+    assert [row["status"] for row in records] == ["Normal", "Anomaly"]
+
+
 def test_prediction_schema_rejects_synthetic_label_and_bounds_inputs() -> None:
     base = {"meter_id":"M1","area":"Whitefield","latitude":12.9,"longitude":77.6,"voltage":230,"current":4,
             "power":1,"consumption_kwh":1,"power_factor":.9,"temperature":25,"humidity":50,"rainfall":0,"wind_speed":1,
@@ -162,10 +183,6 @@ def test_advance_tick_dispatches_all_detected_theft_and_pole_tamper_alerts(monke
     captured: dict[str, object] = {}
 
     monkeypatch.setenv("SMARTGRID_ENABLE_ALERTS", "1")
-    def fail_if_demo_override_runs(_frame):
-        raise AssertionError("research mode must not inject a theft candidate")
-
-    monkeypatch.setattr(api_main, "_ensure_visible_theft_candidate", fail_if_demo_override_runs)
     monkeypatch.setattr(api_main, "classify_meter_events", lambda _frame: predictions.copy())
     monkeypatch.setattr(api_main, "limit_theft_alerts", lambda frame, max_alerts=2, preferred_meter_id=None: frame)
     monkeypatch.setattr(api_main, "_prioritize_sticky_meter", lambda frame, meter_id, sort_columns, ascending=None: frame)
@@ -371,6 +388,33 @@ def test_meter_payload_includes_coordinates_for_dashboard_heatmap() -> None:
     assert meters[0]["longitude"] == 77.75
 
 
+def test_downloadable_daily_report_builds_from_latest_snapshot_not_rolling_buffer(tmp_path, monkeypatch) -> None:
+    runtime = object.__new__(api_main.SmartGridRuntime)
+    runtime.lock = api_main.Lock()
+    runtime.latest_predictions = pd.DataFrame([
+        {"meter_id": "LIVE-1", "timestamp": pd.Timestamp("2026-11-28T10:00:00"), "status": "Normal"},
+        {"meter_id": "LIVE-2", "timestamp": pd.Timestamp("2026-11-28T10:00:00"), "status": "Electricity Theft"},
+    ])
+    runtime.historical_frame = pd.DataFrame()
+    runtime.cached_forecast = {"next_day": 12.0}
+    runtime.paths = api_main.runtime.paths
+    captured = {}
+
+    def fake_generate_report(snapshot, forecast, output_path):
+        captured["meter_ids"] = set(snapshot["meter_id"])
+        captured["forecast"] = forecast
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"fresh live report")
+        return output_path
+
+    monkeypatch.setattr(api_main, "generate_daily_report", fake_generate_report)
+    artifacts = runtime.refresh_downloadable_artifacts(tmp_path / "download-1", artifact="daily_report")
+
+    assert artifacts["daily_report"].read_bytes() == b"fresh live report"
+    assert captured["meter_ids"] == {"LIVE-1", "LIVE-2"}
+    assert captured["forecast"] == {"next_day": 12.0}
+
+
 def test_theft_and_anomaly_payload_counts_are_not_limited(monkeypatch) -> None:
     monkeypatch.setattr(api_main, "explain_prediction", lambda *_args, **_kwargs: {"summary": "test"})
 
@@ -408,98 +452,6 @@ def test_theft_and_anomaly_payload_counts_are_not_limited(monkeypatch) -> None:
     assert len(anomalies["records"]) == 1
     assert anomalies["count"] == 3
     assert anomalies["summary"]["count"] == 3
-
-
-def test_visible_theft_candidate_is_injected_only_when_needed() -> None:
-    frame = pd.DataFrame(
-        [
-            {
-                "meter_id": "M1",
-                "status": "Normal",
-                "theft_probability": 0.12,
-                "random_forest_probability": 0.08,
-                "xgboost_probability": 0.16,
-                "anomaly_score": 0.25,
-                "wastage_score": 0.05,
-                "seeded_theft_probability": 0.0,
-            },
-            {
-                "meter_id": "M2",
-                "status": "Anomaly",
-                "theft_probability": 0.28,
-                "random_forest_probability": 0.21,
-                "xgboost_probability": 0.33,
-                "anomaly_score": 0.52,
-                "wastage_score": 0.12,
-                "seeded_theft_probability": 0.0,
-            },
-        ]
-    )
-
-    promoted = api_main._ensure_visible_theft_candidate(frame)
-
-    assert int((promoted["status"] == "Electricity Theft").sum()) == 1
-    assert float(promoted.loc[promoted["status"] == "Electricity Theft", "theft_probability"].iloc[0]) >= 0.91
-
-    existing = frame.copy()
-    existing.loc[0, "status"] = "Electricity Theft"
-    untouched = api_main._ensure_visible_theft_candidate(existing)
-
-    assert int((untouched["status"] == "Electricity Theft").sum()) == 1
-
-
-def test_runtime_keeps_first_detected_theft_meter_sticky() -> None:
-    runtime = api_main.SmartGridRuntime()
-
-    first_tick = pd.DataFrame(
-        [
-            {
-                "meter_id": "M1",
-                "status": "Electricity Theft",
-                "theft_probability": 0.93,
-                "random_forest_probability": 0.9,
-                "xgboost_probability": 0.95,
-                "anomaly_score": 0.4,
-            },
-            {
-                "meter_id": "M2",
-                "status": "Normal",
-                "theft_probability": 0.2,
-                "random_forest_probability": 0.18,
-                "xgboost_probability": 0.22,
-                "anomaly_score": 0.3,
-            },
-        ]
-    )
-    runtime._capture_sticky_theft_meter(first_tick)
-
-    second_tick = pd.DataFrame(
-        [
-            {
-                "meter_id": "M1",
-                "status": "Normal",
-                "theft_probability": 0.12,
-                "random_forest_probability": 0.11,
-                "xgboost_probability": 0.14,
-                "anomaly_score": 0.18,
-            },
-            {
-                "meter_id": "M2",
-                "status": "Electricity Theft",
-                "theft_probability": 0.88,
-                "random_forest_probability": 0.82,
-                "xgboost_probability": 0.91,
-                "anomaly_score": 0.52,
-            },
-        ]
-    )
-
-    sticky = runtime._apply_sticky_theft_meter(second_tick)
-
-    sticky_row = sticky.loc[sticky["meter_id"] == "M1"].iloc[0]
-    assert runtime.sticky_theft_meter_id == "M1"
-    assert sticky_row["status"] == "Electricity Theft"
-    assert float(sticky_row["theft_probability"]) >= 0.91
 
 
 def test_sticky_theft_sort_key_prioritises_locked_meter() -> None:

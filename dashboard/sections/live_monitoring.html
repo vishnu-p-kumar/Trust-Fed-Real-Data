@@ -88,7 +88,6 @@
             <thead>
               <tr>
                 <th>Meter</th>
-                <th>Source</th>
                 <th>Area</th>
                 <th>Consumption</th>
                 <th>Power</th>
@@ -103,9 +102,9 @@
       </div>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-    <script src="../components/core.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-chart-ready'))" src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-plotly-ready'))" src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
     <script src="../components/charts.js"></script>
     <script>
       (function () {
@@ -127,7 +126,6 @@
               (record) => `
                 <tr>
                   <td>${record.meter_id}</td>
-                  <td><span class="status-badge ${record.source === "synthetic_live_demo" ? "status-warning" : "status-neutral"}">${record.source === "synthetic_live_demo" ? "Synthetic demo" : "Meter"}</span></td>
                   <td>${record.area || "-"}</td>
                   <td>${SmartGridDashboard.formatKwh(record.consumption_kwh || 0, 3)}</td>
                   <td>${SmartGridDashboard.formatDecimal(record.power || 0, 2)} kW</td>
@@ -138,8 +136,7 @@
               `
             )
             .join("");
-          const syntheticCount = (records || []).filter((record) => record.source === "synthetic_live_demo").length;
-          document.getElementById("liveTableMeta").textContent = `${records.length || 0} latest meter readings rendered${syntheticCount ? ` · ${syntheticCount} synthetic demo` : ""}`;
+          document.getElementById("liveTableMeta").textContent = `${records.length || 0} latest meter readings rendered`;
         }
 
         function render(overview, meters) {

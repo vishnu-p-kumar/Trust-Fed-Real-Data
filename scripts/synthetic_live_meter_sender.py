@@ -16,8 +16,13 @@ AREAS = {
     "Whitefield": (12.9698, 77.7499),
     "Koramangala": (12.9279, 77.6271),
     "Electronic City": (12.8452, 77.6602),
+    "Indiranagar": (12.9784, 77.6408),
+    "Jayanagar": (12.9250, 77.5938),
+    "Hebbal": (13.0358, 77.5970),
 }
-ANOMALY_METER_NUMBERS = {5, 15, 25, 35, 45}
+ANOMALY_METER_NUMBERS = {5, 15, 25, 35, 45, 55}
+THEFT_DEMO_METER_NUMBERS = {1, 2}
+REQUIRED_CLASSIFIER_HISTORY_DAYS = 30
 
 
 def load_local_env() -> None:
@@ -33,30 +38,34 @@ def load_local_env() -> None:
 
 def meter_profile(index: int, seed: int) -> dict[str, object]:
     rng = random.Random(seed + index * 7919)
-    pole_number = index // 10 + 1
+    theft_demo = index + 1 in THEFT_DEMO_METER_NUMBERS
+    pole_number = index // 6 + 1
     area = list(AREAS)[(pole_number - 1) % len(AREAS)]
     latitude, longitude = AREAS[area]
+    theft_high_risk_demo = index + 1 == 1
     return {
         "meter_id": f"SIM-MTR-{index + 1:04d}",
         "area": area,
         "latitude": latitude + rng.uniform(-0.003, 0.003),
         "longitude": longitude + rng.uniform(-0.003, 0.003),
-        "daily_kwh": rng.uniform(4.5, 18.0),
-        "power_factor": rng.uniform(0.78, 0.99),
-        "voltage": rng.uniform(222.0, 239.0),
+        "daily_kwh": 18.0 if theft_demo else rng.uniform(4.5, 18.0),
+        "power_factor": 0.985 if index + 1 == 2 else rng.uniform(0.78, 0.99),
+        "voltage": 230.0 if index + 1 == 2 else rng.uniform(222.0, 239.0),
         "transformer_id": f"SIM-TX-{(pole_number - 1) // 10 + 1:02d}",
         "pole_id": f"SIM-POLE-{pole_number:04d}",
         "usage_profile": rng.choice(("residential", "residential", "commercial", "small_industry")),
         "anomaly_demo": index + 1 in ANOMALY_METER_NUMBERS,
+        "theft_demo": theft_demo,
+        "theft_high_risk_demo": theft_high_risk_demo,
         "seed": seed + index * 7919,
     }
 
 
 def make_reading(profile: dict[str, object], timestamp: datetime, interval_seconds: int, *, daily_total: float | None = None) -> dict[str, object]:
     rng = random.Random(int(profile["seed"]) + int(timestamp.timestamp()))
-    if profile["anomaly_demo"]:
-        voltage = rng.uniform(170.0, 179.5)
-        power_factor = rng.uniform(0.56, 0.64)
+    if profile["anomaly_demo"] or profile.get("theft_high_risk_demo"):
+        voltage = rng.uniform(150.0, 158.0)
+        power_factor = rng.uniform(0.42, 0.50)
     else:
         voltage = max(205.0, min(252.0, float(profile["voltage"]) + rng.uniform(-4.0, 4.0)))
         power_factor = max(0.68, min(0.999, float(profile["power_factor"]) + rng.uniform(-0.025, 0.015)))
@@ -136,18 +145,31 @@ def send_warmup(session: requests.Session, api_base: str, profiles: list[dict[st
         for day_offset in range(days, 0, -1):
             day = today - timedelta(days=day_offset)
             weekday_factor = 0.91 if day.weekday() >= 5 else 1.0
-            daily_total = float(profile["daily_kwh"]) * weekday_factor * rng.uniform(0.9, 1.1)
+            if profile.get("theft_demo"):
+                progress = (days - day_offset) / max(days - 1, 1)
+                consumption_factor = max(0.02, 1.0 - 0.98 * progress)
+                daily_total = float(profile["daily_kwh"]) * consumption_factor * weekday_factor * rng.uniform(0.97, 1.03)
+            else:
+                daily_total = float(profile["daily_kwh"]) * weekday_factor * rng.uniform(0.9, 1.1)
             timestamp = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=12)
             history.append(make_reading(profile, timestamp, 86400, daily_total=daily_total))
     total = post_batches(session, api_base, history)
     print(f"Synthetic warm-up sent: {total:,} daily readings across {len(profiles)} meters and {days} days.", flush=True)
 
 
+def synthetic_history_is_complete(health: dict[str, object], meter_count: int, required_days: int) -> bool:
+    return (
+        int(health.get("synthetic_telemetry_meters", 0)) >= meter_count
+        and int(health.get("synthetic_meter_min_valid_days", 0)) >= required_days
+        and int(health.get("synthetic_meter_min_history_days", 0)) >= required_days
+    )
+
+
 def run() -> None:
     load_local_env()
-    parser = argparse.ArgumentParser(description="Send clearly marked synthetic readings for a local 800-meter dashboard demo.")
+    parser = argparse.ArgumentParser(description="Send clearly marked synthetic readings for a local 1,500-meter, 250-pole Bengaluru dashboard demo.")
     parser.add_argument("--api-base", default=os.getenv("SMARTGRID_API_BASE", "http://127.0.0.1:8000").rstrip("/"))
-    parser.add_argument("--count", type=int, default=int(os.getenv("SMARTGRID_SYNTHETIC_METER_COUNT", "800")), help="Number of synthetic meters (default: 800).")
+    parser.add_argument("--count", type=int, default=int(os.getenv("SMARTGRID_SYNTHETIC_METER_COUNT", "1500")), help="Number of synthetic meters (default: 1500; six meters per pole).")
     parser.add_argument("--interval-seconds", type=int, default=int(os.getenv("SMARTGRID_SYNTHETIC_METER_INTERVAL_SECONDS", "300")), help="Seconds between fleet snapshots (default: 300).")
     parser.add_argument("--backfill-days", type=int, default=int(os.getenv("SMARTGRID_SYNTHETIC_METER_BACKFILL_DAYS", "30")), help="Synthetic daily warm-up for forecasts and the SGCC model (default: 30).")
     parser.add_argument("--seed", type=int, default=73021)
@@ -174,10 +196,36 @@ def run() -> None:
     health_response.raise_for_status()
     health = health_response.json()
     existing_synthetic_meters = int(health.get("synthetic_telemetry_meters", 0))
-    if args.backfill_days and existing_synthetic_meters < args.count:
-        send_warmup(session, api_base, profiles, args.backfill_days)
-    elif args.backfill_days:
-        print(f"Synthetic warm-up already exists for {existing_synthetic_meters} meters; reusing it.", flush=True)
+    target_history_days = max(args.backfill_days, REQUIRED_CLASSIFIER_HISTORY_DAYS) if args.backfill_days else 0
+    minimum_valid_days = int(health.get("synthetic_meter_min_valid_days", 0))
+    minimum_history_days = int(health.get("synthetic_meter_min_history_days", 0))
+    history_is_complete = synthetic_history_is_complete(health, args.count, target_history_days)
+    if target_history_days and not history_is_complete:
+        print(
+            "Synthetic warm-up incomplete: "
+            f"{existing_synthetic_meters}/{args.count} meters, "
+            f"minimum {minimum_valid_days} valid days across {minimum_history_days} calendar days; "
+            f"filling {target_history_days} days.",
+            flush=True,
+        )
+        send_warmup(session, api_base, profiles, target_history_days)
+        health_response = session.get(f"{api_base}/health", timeout=20)
+        health_response.raise_for_status()
+        health = health_response.json()
+        if not synthetic_history_is_complete(health, args.count, target_history_days):
+            raise RuntimeError("Synthetic warm-up finished without meeting the configured history requirement.")
+        print("Synthetic warm-up verification passed for every configured meter.", flush=True)
+    elif target_history_days:
+        print(
+            f"Synthetic warm-up already meets the {target_history_days}-day history requirement "
+            f"for {existing_synthetic_meters} meters; reusing it.",
+            flush=True,
+        )
+
+    theft_demo_profiles = [profile for profile in profiles if profile.get("theft_demo")]
+    if history_is_complete and target_history_days and theft_demo_profiles:
+        print("Refreshing the labeled synthetic theft scenarios for two stable demo meters.", flush=True)
+        send_warmup(session, api_base, theft_demo_profiles, REQUIRED_CLASSIFIER_HISTORY_DAYS)
 
     while True:
         timestamp = datetime.now(timezone.utc).replace(microsecond=0)

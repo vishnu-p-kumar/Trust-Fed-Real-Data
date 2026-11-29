@@ -1,0 +1,137 @@
+:root {
+  color-scheme: light;
+}
+
+body[data-theme="light"] {
+  --page: #f3f6fb;
+  --panel: #ffffff;
+  --panel-border: #d8e0eb;
+  --text: #172033;
+  --muted: #617089;
+  --field: #ffffff;
+  --field-border: #cbd5e1;
+  --table-line: #e2e8f0;
+  --pre: #f1f5f9;
+  color-scheme: light;
+}
+
+body[data-theme="dark"] {
+  --page: #0b1220;
+  --panel: #121d30;
+  --panel-border: #26364e;
+  --text: #e8eef8;
+  --muted: #9aabc2;
+  --field: #0b1423;
+  --field-border: #34445d;
+  --table-line: #2b3a50;
+  --pre: #0a1423;
+  color-scheme: dark;
+}
+
+body {
+  min-height: 100vh;
+  background: var(--page);
+  color: var(--text);
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+.navbar {
+  background: var(--panel);
+  border-color: var(--panel-border) !important;
+}
+
+.navbar-brand,
+h2,
+h5,
+label,
+th,
+td {
+  color: var(--text);
+}
+
+.panel {
+  height: 100%;
+  padding: 18px;
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  border-radius: 14px;
+  box-shadow: 0 8px 24px rgb(15 23 42 / 5%);
+}
+
+.muted,
+.text-muted {
+  color: var(--muted) !important;
+}
+
+.metric {
+  color: #0f9b8e;
+  font-size: 1.8rem;
+  font-weight: 700;
+}
+
+body[data-theme="dark"] .metric {
+  color: #6ee7d8;
+}
+
+.form-control,
+.form-select {
+  color: var(--text);
+  background-color: var(--field);
+  border-color: var(--field-border);
+}
+
+.form-control:focus,
+.form-select:focus {
+  color: var(--text);
+  background-color: var(--field);
+}
+
+.form-control::file-selector-button {
+  color: var(--text);
+  background-color: var(--pre);
+}
+
+.table {
+  --bs-table-color: var(--text);
+  --bs-table-bg: transparent;
+  --bs-table-border-color: var(--table-line);
+  margin-bottom: 0;
+}
+
+.table thead th {
+  white-space: nowrap;
+}
+
+pre {
+  max-height: 260px;
+  overflow: auto;
+  padding: 12px;
+  color: #078579;
+  background: var(--pre);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+}
+
+body[data-theme="dark"] pre {
+  color: #6ee7d8;
+}
+
+#uploadStatus,
+#error {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 575.98px) {
+  .navbar {
+    padding-right: 1rem !important;
+    padding-left: 1rem !important;
+  }
+
+  .navbar-brand {
+    font-size: 0.95rem;
+  }
+
+  #clientName {
+    display: none;
+  }
+}

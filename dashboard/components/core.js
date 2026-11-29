@@ -3,6 +3,7 @@
     apiBase: "smartgrid_api_base",
     theme: "smartgrid_theme",
   };
+  let apiBaseOverride = "";
 
   function readStorage(key, fallback) {
     try {
@@ -13,9 +14,9 @@
   }
 
   function getApiBase() {
+    if (apiBaseOverride) return apiBaseOverride.replace(/\/$/, "");
     const configured = readStorage(STORAGE_KEYS.apiBase, "");
     const defaultBase = new URL(window.location.origin);
-    if (window.location.pathname.startsWith("/dashboard/")) return window.location.origin;
     if (defaultBase.port === "8081") defaultBase.port = "8001";
     else if (defaultBase.port === "8080") defaultBase.port = "8000";
     const legacyDefault = configured === "http://127.0.0.1:8000";
@@ -32,7 +33,21 @@
   }
 
   async function fetchJson(path) {
-    const response = await fetch(`${getApiBase()}${path}`, { cache: "no-store", credentials: "include" });
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
+    let response;
+    try {
+      response = await fetch(`${getApiBase()}${path}`, {
+        cache: "no-store",
+        credentials: "include",
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (error.name === "AbortError") throw new Error(`${path}: API request timed out after 15 seconds.`);
+      throw error;
+    } finally {
+      window.clearTimeout(timeout);
+    }
     if (!response.ok) {
       let detail = `Request failed (${response.status})`;
       try {
@@ -124,7 +139,6 @@
 
   function setupSection(options) {
     const refresh = typeof options.refresh === "function" ? options.refresh : null;
-    const socketHandle = typeof options.socket === "function" ? connectWebSocket(options.socket) : null;
     let refreshing = false;
 
     function notifyVisible() {
@@ -154,11 +168,9 @@
     window.addEventListener("message", (event) => {
       const message = event.data || {};
       if (message.type === "dashboard-config") {
+        if (message.apiBase) apiBaseOverride = String(message.apiBase).replace(/\/$/, "");
         if (message.theme) {
           applyTheme(message.theme);
-        }
-        if (message.apiBase) {
-          runRefresh();
         }
       }
       if (message.type === "theme-change" && message.theme) {
@@ -171,22 +183,22 @@
         runRefresh();
         notifyVisible();
       }
+      if (message.type === "dashboard-live-payload" && typeof options.socket === "function") {
+        options.socket(message.payload);
+      }
     });
 
+    window.addEventListener("dashboard-chart-ready", runRefresh, { once: true });
+    window.addEventListener("dashboard-plotly-ready", runRefresh, { once: true });
+
     if (refresh) {
-      runRefresh();
+      if (window.parent === window) runRefresh();
       window.setInterval(runRefresh, options.interval || 3000);
     }
 
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) {
         notifyVisible();
-      }
-    });
-
-    window.addEventListener("beforeunload", () => {
-      if (socketHandle) {
-        socketHandle.close();
       }
     });
 

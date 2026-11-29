@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.feature_engineering import build_feature_matrix
@@ -25,8 +26,13 @@ def score_anomalies(
         enriched["is_anomaly"] = pd.Series(dtype=int)
         return enriched
 
-    anomaly_score = -model.score_samples(features)
-    threshold = float(metadata.get("anomaly_threshold", anomaly_score.mean() if len(anomaly_score) else 0.0))
-    enriched["anomaly_score"] = anomaly_score
-    enriched["is_anomaly"] = (anomaly_score >= threshold).astype(int)
+    raw_anomaly_score = -model.score_samples(features)
+    threshold = float(metadata.get("anomaly_threshold", raw_anomaly_score.mean() if len(raw_anomaly_score) else 0.0))
+    # IsolationForest's score_samples output is an unbounded score, not a probability.
+    # Map it to 0–1 severity so the trained alert threshold corresponds to 0.70.
+    scale = max(abs(threshold) * 0.08, 0.01)
+    threshold_logit = float(np.log(0.7 / 0.3))
+    scaled_distance = np.clip((raw_anomaly_score - threshold) / scale + threshold_logit, -30.0, 30.0)
+    enriched["anomaly_score"] = 1.0 / (1.0 + np.exp(-scaled_distance))
+    enriched["is_anomaly"] = (enriched["anomaly_score"] >= 0.7).astype(int)
     return enriched

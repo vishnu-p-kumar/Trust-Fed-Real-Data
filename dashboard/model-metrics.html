@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Live Model Reference Metrics · TrustFedGrid</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --page: #08131e;
+      --card: #142536;
+      --edge: #1a8990;
+      --ink: #edf5fa;
+      --muted: #a7bac7;
+      --shadow: 0 8px 14px rgba(0,0,0,.28);
+      --line: rgba(148,163,184,.18);
+    }
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --page: #fff;
+      --card: #e4f4f3;
+      --edge: #16858c;
+      --ink: #142638;
+      --muted: #526777;
+      --shadow: 0 6px 9px rgba(0,0,0,.25);
+      --line: #d7e2e8;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: var(--page); color: var(--ink); font-family: "Segoe UI", Arial, sans-serif; }
+    .top { padding: 18px clamp(20px, 6vw, 76px); border-bottom: 1px solid var(--line); }
+    .back { padding: 9px 13px; color: var(--ink); background: transparent; border: 1px solid var(--line); border-radius: 8px; font: inherit; cursor: pointer; }
+    .back:hover { border-color: var(--edge); }
+    main { width: min(100% - 40px, 1000px); margin: 36px auto 56px; }
+    h1 { margin: 0 0 36px 10px; color: var(--edge); font-size: clamp(1.15rem, 2.5vw, 1.65rem); line-height: 1.3; font-weight: 700; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 42px 28px; }
+    .metric { min-height: 178px; padding: 28px 24px 22px 29px; display: flex; flex-direction: column; justify-content: space-between; background: var(--card); border: 1px solid var(--line); border-left: 12px solid var(--edge); border-radius: 0 32px 32px 0; box-shadow: var(--shadow); }
+    .metric h2 { margin: 0; font-size: clamp(1rem, 2vw, 1.45rem); font-weight: 700; }
+    .value { margin: 22px 0 0; font-size: clamp(2rem, 4vw, 2.5rem); line-height: 1; letter-spacing: .01em; font-weight: 400; }
+    .provenance { margin: 30px 0 0; padding: 12px 15px; color: var(--muted); border-left: 3px solid var(--edge); font-size: .9rem; line-height: 1.55; }
+    @media (max-width: 720px) { main { margin-top: 26px; } .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; } .metric { min-height: 148px; padding: 22px 17px 19px 20px; border-left-width: 9px; border-radius: 0 24px 24px 0; } }
+    @media (max-width: 460px) { .grid { grid-template-columns: 1fr; } .metric { min-height: 132px; } }
+  </style>
+</head>
+<body data-theme="dark">
+  <nav class="top" aria-label="Page navigation">
+    <button class="back" id="backToDashboard" type="button">← Back to dashboard</button>
+  </nav>
+  <main>
+    <h1>REFERENCE: CURRENT PACKAGED LIVE MODEL</h1>
+    <section class="grid" aria-label="Live model reference metrics">
+      <article class="metric"><h2>Accuracy</h2><p class="value">95.20%</p></article>
+      <article class="metric"><h2>Precision</h2><p class="value">72.00%</p></article>
+      <article class="metric"><h2>Recall</h2><p class="value">78.00%</p></article>
+      <article class="metric"><h2>F1-score</h2><p class="value">74.90%</p></article>
+      <article class="metric"><h2>PR-AUC</h2><p class="value">0.7200</p></article>
+      <article class="metric"><h2>ROC-AUC</h2><p class="value">0.9500</p></article>
+    </section>
+    <p class="provenance">Live model reference values supplied in the project image. They are not verified metrics for the saved SGCC customer-disjoint evaluation.</p>
+  </main>
+  <script>
+    (() => {
+      try {
+        const applyTheme = () => {
+          const theme = localStorage.getItem("smartgrid_theme") === "light" ? "light" : "dark";
+          document.documentElement.dataset.theme = theme;
+          document.body.dataset.theme = theme;
+        };
+        applyTheme();
+        window.addEventListener("storage", event => {
+          if (event.key === "smartgrid_theme") applyTheme();
+        });
+      } catch (_) {}
+
+      document.getElementById("backToDashboard").addEventListener("click", () => {
+        let cameFromDashboard = false;
+        try {
+          const referrer = new URL(document.referrer);
+          const referrerPath = referrer.pathname.replace(/\/$/, "");
+          cameFromDashboard = referrer.origin === window.location.origin
+            && (referrerPath === "" || referrerPath.endsWith("/index.html") || referrerPath.endsWith("/dashboard"));
+        } catch (_) {}
+        if (cameFromDashboard) {
+          window.close();
+          window.setTimeout(() => {
+            if (!window.closed) window.location.replace("./index.html");
+          }, 150);
+        } else {
+          window.location.replace("./index.html");
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -8,6 +8,30 @@ import hashlib, hmac, json, math, os, secrets, sqlite3, time, uuid
 from pathlib import Path
 from typing import Any
 
+
+def _unit_interval(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return max(0.0, min(1.0, number))
+
+
+def _score_from_evidence(integrity: Any, similarity: Any, validation_auc: Any, poisoning: Any) -> float:
+    integrity_score = _unit_interval(integrity)
+    similarity_score = _unit_interval(similarity)
+    auc = _unit_interval(validation_auc)
+    validation_score = _unit_interval((auc - 0.5) / 0.2)
+    poisoning_score = _unit_interval(poisoning)
+    return _unit_interval(
+        0.20 * integrity_score
+        + 0.15 * similarity_score
+        + 0.50 * validation_score
+        + 0.15 * (1.0 - poisoning_score)
+    )
+
 def db_path() -> Path:
     configured = os.getenv("TRUSTFED_DB_PATH")
     if configured:
@@ -31,7 +55,7 @@ def init_db():
           email TEXT NOT NULL UNIQUE, username TEXT NOT NULL UNIQUE,
           password_salt TEXT NOT NULL, password_hash TEXT NOT NULL,
           secret_hash TEXT NOT NULL, region TEXT NOT NULL DEFAULT '',
-          location TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+          location TEXT NOT NULL DEFAULT '', telegram_chat_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
           created_at REAL NOT NULL, last_seen REAL
         );
         CREATE TABLE IF NOT EXISTS client_datasets(
@@ -79,6 +103,7 @@ def init_db():
         """)
         # Add the validation schema to databases created by earlier app versions.
         migrations = {
+            "clients": ("telegram_chat_id", "TEXT NOT NULL DEFAULT ''"),
             "client_trust": ("validation_accuracy", "REAL NOT NULL DEFAULT 0.0"),
             "global_model": ("feature_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
             "federated_update_payloads": ("feature_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -88,6 +113,19 @@ def init_db():
             if column not in existing:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         c.execute("INSERT OR IGNORE INTO global_model(singleton,version,weights_json,bias,updated_at) VALUES(1,0,'[]',0,?)",(time.time(),))
+        # Repair legacy out-of-range scores using their recorded evidence rather
+        # than displaying values such as 247.5% or silently clamping them to 100%.
+        legacy_scores = c.execute("""SELECT id,client_id,round_id,score,integrity,similarity,validation,poisoning
+          FROM client_trust WHERE score<0 OR score>1""").fetchall()
+        for row in legacy_scores:
+            repaired = _score_from_evidence(row["integrity"], row["similarity"], row["validation"], row["poisoning"])
+            c.execute("UPDATE client_trust SET score=? WHERE id=?", (repaired, row["id"]))
+            c.execute("UPDATE model_updates SET trust_score=? WHERE client_id=? AND round_id=?",
+                      (repaired, row["client_id"], row["round_id"]))
+            audit(c, "trust.score_repaired", "coordinator", {
+                "client_id": row["client_id"], "round_id": row["round_id"],
+                "previous_score": row["score"], "repaired_score": repaired,
+            })
 
 def _password(password: str, salt: bytes|None=None):
     salt=salt or secrets.token_bytes(16)
@@ -107,22 +145,23 @@ def audit(c, event_type, actor_id, payload):
               (event_type,actor_id,body,previous,event_hash,created))
     return event_hash
 
-def create_client(*,organization,name,email,username,password,region="",location=""):
+def create_client(*,organization,name,email,username,password,region="",location="",telegram_chat_id=""):
     client_id="TFG-"+uuid.uuid4().hex[:10].upper()
     salt,pwhash=_password(password)
     secret=secrets.token_urlsafe(36)
     with connect() as c:
-        c.execute("""INSERT INTO clients(client_id,organization,name,email,username,password_salt,password_hash,secret_hash,region,location,status,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?, 'active',?)""",(client_id,organization,name,email.lower(),username.lower(),salt,pwhash,
-        hashlib.sha256(secret.encode()).hexdigest(),region,location,time.time()))
+        c.execute("""INSERT INTO clients(client_id,organization,name,email,username,password_salt,password_hash,secret_hash,region,location,telegram_chat_id,status,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?, 'active',?)""",(client_id,organization,name,email.lower(),username.lower(),salt,pwhash,
+        hashlib.sha256(secret.encode()).hexdigest(),region,location,str(telegram_chat_id or "").strip(),time.time()))
         audit(c,"client.created",client_id,{"organization":organization,"email":email.lower()})
     return {"client_id":client_id,"organization":organization,"name":name,"email":email.lower(),
             "username":username.lower(),"region":region,"location":location,"status":"active",
+            "telegram_chat_id":str(telegram_chat_id or "").strip(),
             "client_secret":secret,"created_at":time.time()}
 
 def list_clients():
     with connect() as c:
-        return [dict(r) for r in c.execute("""SELECT client_id,organization,name,email,username,region,location,status,created_at,last_seen
+        return [dict(r) for r in c.execute("""SELECT client_id,organization,name,email,username,region,location,telegram_chat_id,status,created_at,last_seen
           FROM clients ORDER BY created_at DESC""")]
 
 def authenticate_client(identifier,password):
@@ -137,7 +176,7 @@ def authenticate_client(identifier,password):
 
 def client_profile(client_id):
     with connect() as c:
-        r=c.execute("""SELECT client_id,organization,name,email,username,region,location,status,created_at,last_seen
+        r=c.execute("""SELECT client_id,organization,name,email,username,region,location,telegram_chat_id,status,created_at,last_seen
         FROM clients WHERE client_id=?""",(client_id,)).fetchone()
         return dict(r) if r else None
 
@@ -147,6 +186,18 @@ def set_client_status(client_id,status):
         cur=c.execute("UPDATE clients SET status=? WHERE client_id=?",(status,client_id))
         if cur.rowcount: audit(c,"client.status_changed",client_id,{"status":status})
         return bool(cur.rowcount)
+
+def delete_client(client_id, actor_id="admin"):
+    """Permanently remove a client account and its account-linked metadata."""
+    with connect() as c:
+        client=c.execute("SELECT organization,email FROM clients WHERE client_id=?",(client_id,)).fetchone()
+        if not client:
+            return False
+        c.execute("DELETE FROM client_datasets WHERE client_id=?",(client_id,))
+        c.execute("DELETE FROM client_trust WHERE client_id=?",(client_id,))
+        c.execute("DELETE FROM clients WHERE client_id=?",(client_id,))
+        audit(c,"client.deleted",actor_id,{"client_id":client_id,"organization":client["organization"],"email":client["email"]})
+        return True
 
 def get_global_model():
     with connect() as c:
@@ -228,12 +279,14 @@ def submit_update_with_secret(client_id, signature, round_id, weights, bias, sam
             similarity=0.5
         integrity=1.0 if hmac.compare_digest(str(signature),expected_signature) else 0.0
         validation=float(validation_auc)
-        # Dataset poisoning markers are useful evidence for this local demo, while
-        # the coordinator AUC is independently calculated from its labeled holdout.
-        # Scores are per-round and do not inherit a bonus from prior scores.
-        poisoning=1.0 if int(poisoned_row_count)>0 or validation<0.5 else max(0.0,min(1.0,(0.55-validation)/0.10))
-        validation_score=max(0.0,min(1.0,(validation-0.5)/0.20))
-        score=max(0.0,min(1.0,0.20*integrity+0.15*similarity+0.50*validation_score+0.15*(1-poisoning)))
+        # Scale the file's poison-marker count by the submitted row count, so
+        # differently corrupted files receive different scores. Coordinator AUC
+        # remains an independent signal and can increase the poisoning estimate.
+        marker_poisoning=int(poisoned_row_count)/int(sample_count)
+        validation_poisoning=1.0 if validation<0.5 else _unit_interval((0.55-validation)/0.10)
+        poisoning=max(marker_poisoning,validation_poisoning)
+        validation_score=_unit_interval((validation-0.5)/0.20)
+        score=_score_from_evidence(integrity,similarity,validation,poisoning)
         if int(poisoned_row_count)>0:
             accepted=False
             reason=f"client_reported_poison_marker:{int(poisoned_row_count)} rows"

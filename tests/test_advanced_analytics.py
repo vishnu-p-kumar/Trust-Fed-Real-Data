@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 
+from src import detect_anomaly
 from src.energy_efficiency import calculate_efficiency_metrics
 from src.feature_engineering import build_feature_matrix
-from src.risk_scoring import score_meter_risk
+from src.risk_scoring import composite_risk_score, score_meter_risk
 from src.transformer_forecasting import forecast_transformer_horizons, train_transformer_forecaster
 
 
@@ -61,6 +64,49 @@ def test_risk_scoring_generates_score_and_level(sample_meter_frame: pd.DataFrame
     assert scored["risk_score"].between(0, 100).all()
     assert set(scored["risk_level"].unique()).issubset({"Low", "Medium", "High", "Critical"})
     assert scored.loc[scored["meter_id"] == "M0104", "risk_score"].mean() > scored.loc[scored["meter_id"] == "M0101", "risk_score"].mean()
+
+
+def test_risk_score_for_meter_does_not_change_with_unrelated_rows() -> None:
+    single = pd.DataFrame({
+        "meter_id": ["same"], "anomaly_score": [0.2], "theft_probability": [0.4],
+        "voltage_irregularity": [0.1], "night_usage_ratio": [0.3],
+    })
+    with_other_meter = pd.concat([
+        single,
+        pd.DataFrame({
+            "meter_id": ["other"], "anomaly_score": [0.9], "theft_probability": [0.99],
+            "voltage_irregularity": [0.8], "night_usage_ratio": [0.9],
+        }),
+    ], ignore_index=True)
+    assert score_meter_risk(single).loc[0, "risk_score"] == score_meter_risk(with_other_meter).loc[0, "risk_score"]
+
+
+def test_composite_risk_score_is_separate_and_bounded() -> None:
+    assert composite_risk_score(0.5, 0.8, voltage_irregularity=0.2, power_factor_loss=0.3) == 50.5
+    assert composite_risk_score(1.0, 1.0, voltage_irregularity=1.0) == 100.0
+
+
+def test_isolation_forest_score_is_reported_as_threshold_calibrated_severity(monkeypatch) -> None:
+    class Model:
+        def score_samples(self, features):
+            return np.array([-0.45, -0.50, -0.60])
+
+    frame = pd.DataFrame({"meter_id": ["normal", "threshold", "outlier"]})
+    monkeypatch.setattr(detect_anomaly, "ensure_project_dirs", lambda: SimpleNamespace(
+        isolation_forest=Path("model"), model_metadata=Path("metadata")))
+    monkeypatch.setattr(detect_anomaly, "load_json", lambda *_args, **_kwargs: {
+        "feature_columns": ["feature"], "anomaly_threshold": 0.5,
+    })
+    monkeypatch.setattr(detect_anomaly, "load_joblib", lambda *_args, **_kwargs: Model())
+    monkeypatch.setattr(detect_anomaly, "build_feature_matrix", lambda data, **_kwargs: (
+        data.copy(), pd.DataFrame({"feature": [1.0, 2.0, 3.0]})))
+
+    scored = detect_anomaly.score_anomalies(frame)
+    assert scored["anomaly_score"].between(0.0, 1.0).all()
+    assert list(scored["is_anomaly"]) == [0, 1, 1]
+    assert scored.loc[1, "anomaly_score"] == 0.7
+    assert scored.loc[1, "is_anomaly"] == 1
+    assert scored.loc[2, "anomaly_score"] > scored.loc[1, "anomaly_score"]
 
 
 def test_efficiency_metrics_flag_low_efficiency(sample_meter_frame: pd.DataFrame) -> None:

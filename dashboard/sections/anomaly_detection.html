@@ -26,12 +26,12 @@
     <section class="dashboard-section">
       <header class="section-header">
         <div>
-          <p class="eyebrow mb-0">Outlier Analytics</p>
+          <p class="eyebrow mb-0">Electrical Quality Monitoring</p>
           <h2>Anomaly Detection</h2>
-          <p>Isolation Forest scoring, suspicious usage shifts, and outlier clusters needing operator review.</p>
+          <p>Electrical anomaly severity is scored separately from theft risk. Live alerts check for out-of-range voltage and low power factor.</p>
         </div>
         <div class="section-header-actions">
-          <span class="live-pill"><i class="bi bi-activity"></i> Isolation Forest alerts</span>
+          <span class="live-pill"><i class="bi bi-activity"></i> Electrical anomaly alerts</span>
         </div>
       </header>
 
@@ -44,12 +44,12 @@
         <article class="kpi-card glass-card">
           <span class="kpi-label">Average Score</span>
           <strong class="kpi-value" id="anomalyAverage">0.000</strong>
-          <div class="kpi-meta">Mean anomaly intensity</div>
+          <div class="kpi-meta">Mean normalized anomaly severity (0–1)</div>
         </article>
         <article class="kpi-card glass-card">
           <span class="kpi-label">Highest Score</span>
           <strong class="kpi-value" id="anomalyHighest">0.000</strong>
-          <div class="kpi-meta">Top outlier severity</div>
+          <div class="kpi-meta">Highest normalized severity (0–1)</div>
         </article>
         <article class="kpi-card glass-card">
           <span class="kpi-label">Impacted Areas</span>
@@ -66,7 +66,7 @@
         </article>
         <article class="chart-card glass-card">
           <h3>Suspicious Meter Scatter</h3>
-          <p>Anomaly intensity against consumption with risk-sensitive marker sizing.</p>
+          <p>Anomaly intensity against consumption with markers sized by anomaly severity.</p>
           <div class="plot-host" id="anomalyScatter"></div>
         </article>
       </div>
@@ -81,7 +81,7 @@
               <th>Area</th>
               <th>Consumption</th>
               <th>Anomaly Score</th>
-              <th>Risk Score</th>
+              <th>Anomaly Severity</th>
               <th>Status</th>
               <th>Timestamp</th>
             </tr>
@@ -91,9 +91,9 @@
       </article>
     </section>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
-    <script src="../components/core.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-chart-ready'))" src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+    <script async onload="window.dispatchEvent(new Event('dashboard-plotly-ready'))" src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
     <script src="../components/charts.js"></script>
     <script>
       (function () {
@@ -118,7 +118,7 @@
                   <td>${record.area || "-"}</td>
                   <td>${SmartGridDashboard.formatKwh(record.consumption_kwh || 0, 2)}</td>
                   <td>${SmartGridDashboard.formatDecimal(record.anomaly_score || 0, 3)}</td>
-                  <td>${SmartGridDashboard.formatDecimal(record.risk_score || 0, 1)}</td>
+                  <td>${SmartGridDashboard.formatDecimal(Number(record.anomaly_score || 0) * 100, 1)}%</td>
                   <td><span class="status-badge ${SmartGridDashboard.statusBadge(record.status)}">${record.status || "Anomaly"}</span></td>
                   <td>${String(record.timestamp || "").replace("T", " ").slice(0, 19)}</td>
                 </tr>
@@ -153,8 +153,8 @@
                 mode: "markers",
                 type: "scatter",
                 marker: {
-                  size: records.map((row) => 10 + Number(row.risk_score || 0) / 10),
-                  color: records.map((row) => Number(row.risk_score || 0)),
+                  size: records.map((row) => 10 + Number(row.anomaly_score || 0) * 24),
+                  color: records.map((row) => Number(row.anomaly_score || 0)),
                   colorscale: "Turbo",
                   opacity: 0.82,
                   showscale: true,

@@ -28,7 +28,7 @@
       href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"
       crossorigin="anonymous"
     />
-    <link rel="stylesheet" href="../style.css?v=2026-04-23-heatmap-zoom-stability" />
+    <link rel="stylesheet" href="../style.css?v=2026-11-27-heatmap-reports-v2" />
   </head>
   <body data-theme="dark">
     <section class="dashboard-section">
@@ -40,7 +40,7 @@
         </div>
         <div class="section-header-actions">
           <span class="live-pill"><i class="bi bi-clock-history"></i> Current tick only</span>
-          <a class="report-link" href="../theft_heatmap.html" target="_blank" rel="noreferrer">
+          <a class="report-link" id="openFoliumHeatmap" href="../theft_heatmap.html" target="_blank" rel="noreferrer">
             <i class="bi bi-box-arrow-up-right"></i>
             Open Folium Heatmap
           </a>
@@ -82,12 +82,13 @@
           <div class="insight-list" id="heatmapHotspots"></div>
         </article>
       </div>
+      <p id="heatmapLoadStatus" class="kpi-meta mt-3" role="status" aria-live="polite"></p>
     </section>
 
     <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
-    <script src="../components/core.js?v=2026-04-23-heatmap-zoom-stability"></script>
-    <script src="../components/heatmap.js?v=2026-04-23-heatmap-zoom-stability"></script>
+    <script src="../components/core.js?v=2026-11-27-edge-refresh-v1"></script>
+    <script src="../components/heatmap.js?v=2026-11-27-heatmap-reports-v2"></script>
     <script>
       (function () {
         function metric(id, value) {
@@ -146,18 +147,25 @@
         }
 
         async function refresh() {
-          const [meters, theft, anomalies] = await Promise.all([
-            SmartGridDashboard.fetchJson("/meters?limit=400"),
-            SmartGridDashboard.fetchJson("/theft?limit=120"),
-            SmartGridDashboard.fetchJson("/anomalies?limit=120"),
-          ]);
-          render(meters, theft, anomalies);
+          const status = document.getElementById("heatmapLoadStatus");
+          document.getElementById("openFoliumHeatmap").href = `${SmartGridDashboard.getApiBase()}/artifacts/heatmap`;
+          try {
+            const [meters, theft, anomalies] = await Promise.all([
+              SmartGridDashboard.fetchJson("/meters?limit=10000"),
+              SmartGridDashboard.fetchJson("/theft?limit=120"),
+              SmartGridDashboard.fetchJson("/anomalies?limit=120"),
+            ]);
+            render(Array.isArray(meters) ? meters : [], theft || { records: [] }, anomalies || { records: [] });
+            status.textContent = meters.length ? `Showing ${meters.length.toLocaleString()} current meter readings.` : "The API returned no current meter readings.";
+          } catch (error) {
+            status.textContent = `Heatmap data could not load: ${error.message}`;
+          }
         }
 
         SmartGridDashboard.setupSection({
           name: "heatmap",
           refresh,
-          interval: 10000,
+          interval: 30000,
         });
       })();
     </script>

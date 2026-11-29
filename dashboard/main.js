@@ -1,5 +1,5 @@
 (function () {
-  const DASHBOARD_ASSET_VERSION = "2026-11-02-map-tiles-no-notice-v1";
+  const DASHBOARD_ASSET_VERSION = "2026-11-28-live-metrics-new-tab-back-v3";
   const SECTIONS = {
     overview: { path: "./sections/overview.html", title: "Overview", subtitle: "System-wide KPIs, live demand, and smart-grid operational health." },
     live_monitoring: { path: "./sections/live_monitoring.html", title: "Live Monitoring", subtitle: "Realtime electricity usage, peak load shifts, and area demand trends." },
@@ -13,6 +13,7 @@
     alerts: { path: "./sections/alerts.html", title: "Alert Center", subtitle: "Realtime alert streams for theft, anomalies, voltage irregularities, and drift events." },
     reports: { path: "./sections/reports.html", title: "Reports & Insights", subtitle: "Operational summaries, downloadable reports, and daily analytics intelligence." },
     federated_research: { path: "./sections/federated_research.html", title: "Federated Research", subtitle: "Run bounded local simulations and inspect measured client and model results." },
+    federated_clients: { path: "./admin/clients.html", title: "Federated Clients", subtitle: "Manage client organizations, training rounds, trust, and audit history." },
   };
 
   const STORAGE_KEYS = {
@@ -22,6 +23,9 @@
   };
   const frameRegistry = new Map();
   let activeSectionKey = null;
+  let liveSocket = null;
+  let liveSocketRetry = null;
+  let liveSocketEpoch = 0;
 
   function readStorage(key, fallback) {
     try {
@@ -41,14 +45,12 @@
 
   function currentApiBase() {
     const configured = readStorage(STORAGE_KEYS.apiBase, "");
+    const legacyDefault = configured === "http://127.0.0.1:8000";
+    if (configured && !legacyDefault) return configured.replace(/\/$/, "");
     const defaultBase = new URL(window.location.origin);
-    if (window.location.pathname.startsWith("/dashboard/")) {
-      return window.location.origin;
-    }
     if (defaultBase.port === "8081") defaultBase.port = "8001";
     else if (defaultBase.port === "8080") defaultBase.port = "8000";
-    const legacyDefault = configured === "http://127.0.0.1:8000";
-    return (configured && !legacyDefault ? configured : defaultBase.origin).replace(/\/$/, "");
+    return defaultBase.origin.replace(/\/$/, "");
   }
 
   function currentTheme() {
@@ -98,6 +100,64 @@
     frameRegistry.forEach((frame) => {
       postToFrame(frame, message);
     });
+  }
+
+  function connectLiveSocket() {
+    const epoch = ++liveSocketEpoch;
+    if (liveSocketRetry) {
+      window.clearTimeout(liveSocketRetry);
+      liveSocketRetry = null;
+    }
+    try {
+      liveSocket = new WebSocket(`${currentApiBase().replace(/^http/, "ws")}/ws/live`);
+      liveSocket.onmessage = (event) => {
+        if (epoch !== liveSocketEpoch || !activeFrame()) return;
+        try {
+          postToFrame(activeFrame(), { type: "dashboard-live-payload", payload: JSON.parse(event.data) });
+        } catch (error) {
+          return;
+        }
+      };
+      liveSocket.onclose = () => {
+        if (epoch === liveSocketEpoch) {
+          updateApiStatus();
+          liveSocketRetry = window.setTimeout(connectLiveSocket, 4000);
+        }
+      };
+      liveSocket.onerror = () => {
+        if (epoch === liveSocketEpoch && liveSocket) liveSocket.close();
+      };
+    } catch (error) {
+      liveSocketRetry = window.setTimeout(connectLiveSocket, 4000);
+    }
+  }
+
+  function resetLiveSocket() {
+    ++liveSocketEpoch;
+    if (liveSocketRetry) {
+      window.clearTimeout(liveSocketRetry);
+      liveSocketRetry = null;
+    }
+    if (liveSocket) {
+      liveSocket.onclose = null;
+      liveSocket.close();
+      liveSocket = null;
+    }
+    connectLiveSocket();
+  }
+
+  function pauseLiveSocket() {
+    ++liveSocketEpoch;
+    if (liveSocketRetry) {
+      window.clearTimeout(liveSocketRetry);
+      liveSocketRetry = null;
+    }
+    if (liveSocket) {
+      liveSocket.onclose = null;
+      liveSocket.onerror = null;
+      liveSocket.close();
+      liveSocket = null;
+    }
   }
 
   function ensureFrame(sectionKey) {
@@ -168,8 +228,17 @@
     const dot = document.getElementById("apiStatusDot");
     const text = document.getElementById("apiStatusText");
     const meta = document.getElementById("apiStatusMeta");
+    text.textContent = "Connecting to API…";
+    meta.textContent = "Checking backend connectivity";
     try {
-      const response = await fetch(`${currentApiBase()}/health`);
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 15000);
+      let response;
+      try {
+        response = await fetch(`${currentApiBase()}/health/status`, { cache: "no-store", signal: controller.signal });
+      } finally {
+        window.clearTimeout(timeout);
+      }
       if (!response.ok) {
         throw new Error("Health request failed.");
       }
@@ -180,7 +249,9 @@
     } catch (error) {
       dot.className = "status-dot offline";
       text.textContent = "API unavailable";
-      meta.textContent = "Check the FastAPI server and API base URL.";
+      meta.textContent = error.name === "AbortError"
+        ? "Health check exceeded 15 seconds. The backend may be starting or overloaded."
+        : "Check the FastAPI server and API base URL.";
     }
   }
 
@@ -207,7 +278,9 @@
         apiBase: currentApiBase(),
         theme: currentTheme(),
       });
+      broadcastToFrame({ type: "dashboard-refresh" });
       updateApiStatus();
+      resetLiveSocket();
     });
 
     document.getElementById("refreshButton").addEventListener("click", () => {
@@ -222,6 +295,12 @@
       broadcastToLoadedFrames({ type: "theme-change", theme: nextTheme });
     });
 
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEYS.theme || !["light", "dark"].includes(event.newValue)) return;
+      applyTheme(event.newValue);
+      broadcastToLoadedFrames({ type: "theme-change", theme: event.newValue });
+    });
+
     document.getElementById("sidebarToggle").addEventListener("click", () => {
       document.getElementById("sidebar").classList.toggle("open");
     });
@@ -231,10 +310,14 @@
       if (message.type === "section-ready") {
         sendConfigToFrame();
       }
-      if (message.type === "section-status" && message.text) {
-        document.getElementById("apiStatusMeta").textContent = message.text;
-      }
     });
+
+    window.addEventListener("pageshow", (event) => {
+      if (!event.persisted) return;
+      updateApiStatus();
+      resetLiveSocket();
+    });
+    window.addEventListener("pagehide", pauseLiveSocket);
 
     const initialFrame = document.getElementById("sectionFrame");
     if (initialFrame) {
@@ -243,7 +326,7 @@
 
     loadSection(readStorage(STORAGE_KEYS.section, "overview"));
     updateApiStatus();
-    setInterval(updateApiStatus, 10000);
+    connectLiveSocket();
   }
 
   init();

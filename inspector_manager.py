@@ -9,7 +9,10 @@ from typing import Any
 from login import ensure_users_file, hash_password, users_file_path
 from utils.helpers import save_json
 
-USERNAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{3,32}$")
+GMAIL_USERNAME_PATTERN = re.compile(
+    r"^(?=.{6,30}@gmail\.com$)(?!.*\.\.)[a-z0-9](?:[a-z0-9.]*[a-z0-9])?@gmail\.com$",
+    re.IGNORECASE,
+)
 
 
 def _sanitise_inspector(record: dict[str, Any]) -> dict[str, Any]:
@@ -39,8 +42,8 @@ def create_inspector(
     clean_chat_id = chat_id.strip()
     if len(clean_name) < 3:
         raise ValueError("Inspector name must be at least 3 characters long.")
-    if not USERNAME_PATTERN.match(clean_username):
-        raise ValueError("Username must be 3-32 characters and use letters, numbers, dot, underscore, or hyphen.")
+    if not GMAIL_USERNAME_PATTERN.fullmatch(clean_username):
+        raise ValueError("Inspector username must be a valid Gmail address with a 6-30 character account name.")
     if len(clean_password) < 6:
         raise ValueError("Password must be at least 6 characters long.")
     if len(clean_area) < 2:
