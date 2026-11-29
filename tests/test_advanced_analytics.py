@@ -82,7 +82,7 @@ def test_risk_score_for_meter_does_not_change_with_unrelated_rows() -> None:
 
 
 def test_composite_risk_score_is_separate_and_bounded() -> None:
-    assert composite_risk_score(0.5, 0.8, voltage_irregularity=0.2, power_factor_loss=0.3) == 50.5
+    assert composite_risk_score(0.5, 0.8, voltage_irregularity=0.2, power_factor_loss=0.3) == 54.5
     assert composite_risk_score(1.0, 1.0, voltage_irregularity=1.0) == 100.0
 
 

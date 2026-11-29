@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pandas as pd
 import pytest
@@ -72,7 +73,7 @@ def test_health_endpoint(monkeypatch) -> None:
     assert response.json()["status"] == "ok"
 
 
-def test_research_routes_require_admin_and_return_run_result(monkeypatch) -> None:
+def test_research_routes_require_admin_and_return_run_result(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(api_main.runtime, "bootstrap", lambda: None)
     monkeypatch.setattr(api_main.runtime, "send_telegram_status", lambda *args, **kwargs: {"status": "skipped"})
     monkeypatch.setattr(api_main.runtime, "simulation_loop", _idle_loop)
@@ -82,6 +83,16 @@ def test_research_routes_require_admin_and_return_run_result(monkeypatch) -> Non
     assert denied.status_code == 401
 
     monkeypatch.setattr(api_main, "_require_role", lambda _request, role: {"role": role})
+    dataset_path = tmp_path / "datasets" / "sgcc" / "processed" / "sgcc_meter_features.csv.gz"
+    dataset_path.parent.mkdir(parents=True)
+    pd.DataFrame({"meter_id": ["M1", "M2"], "is_theft": [0, 1], "voltage": [230.0, 220.0]}).to_csv(
+        dataset_path, index=False, compression="gzip"
+    )
+    monkeypatch.setattr(
+        api_main.runtime,
+        "paths",
+        replace(api_main.runtime.paths, root=tmp_path, reports_dir=tmp_path / "reports"),
+    )
     captured = {}
     def fake_run_experiment(config, output_dir, dataframe=None):
         captured["dataframe"] = dataframe
@@ -199,6 +210,7 @@ def test_advance_tick_dispatches_all_detected_theft_and_pole_tamper_alerts(monke
         return [{"provider": "telegram", "status": "sent", "count": len(frame), "recipients": 3}]
 
     monkeypatch.setattr(api_main, "dispatch_alerts", fake_dispatch)
+    monkeypatch.setattr(api_main, "send_admin_telegram_summary", lambda _summary: {"provider": "telegram_admin", "status": "skipped"})
 
     runtime.advance_tick()
 
@@ -206,7 +218,10 @@ def test_advance_tick_dispatches_all_detected_theft_and_pole_tamper_alerts(monke
     assert captured["limit"] is None
     assert list(sent_frame["area"]) == ["Area A", "Area B", "Area C"]
     assert list(sent_frame.get("status", pd.Series(dtype=object)).fillna(""))[:2] == ["Electricity Theft", "Electricity Theft"]
-    assert runtime.cached_alert_results == [{"provider": "telegram", "status": "sent", "count": 3, "recipients": 3}]
+    assert runtime.cached_alert_results == [
+        {"provider": "telegram", "status": "sent", "count": 3, "recipients": 3},
+        {"provider": "telegram_admin", "status": "skipped"},
+    ]
 
 
 def test_add_inspector_sends_telegram_welcome_message(monkeypatch) -> None:
@@ -238,7 +253,7 @@ def test_add_inspector_sends_telegram_welcome_message(monkeypatch) -> None:
             "/api/inspectors",
             json={
                 "name": "Field One",
-                "username": "inspector1",
+                "username": "field.one1@gmail.com",
                 "password": "secret123",
                 "assigned_area": "Area A",
                 "chat_id": "1242950500",
@@ -247,7 +262,7 @@ def test_add_inspector_sends_telegram_welcome_message(monkeypatch) -> None:
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["inspector"]["username"] == "inspector1"
+    assert payload["inspector"]["username"] == "field.one1@gmail.com"
     assert payload["notification"] == {"provider": "telegram", "status": "sent", "recipients": 1, "count": 1}
 
 

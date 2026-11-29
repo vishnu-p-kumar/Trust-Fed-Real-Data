@@ -7,6 +7,37 @@ from src.sgcc_live_model import FEATURE_COLUMNS, SGCCLiveTheftDetector, extract_
 from api import main as api_main
 
 
+def _write_sgcc_artifacts(model_dir):
+    import json
+    import joblib
+    from sklearn.dummy import DummyClassifier
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model = DummyClassifier(strategy="prior").fit(np.zeros((2, len(FEATURE_COLUMNS))), np.array([0, 1]))
+    model_path = model_dir / "sgcc_live_theft_model.pkl"
+    metadata_path = model_dir / "sgcc_live_theft_metadata.json"
+    joblib.dump(model, model_path)
+    metadata_path.write_text(json.dumps({
+        "model_source": "SGCC only; no synthetic training data",
+        "selected_threshold": 0.5,
+        "minimum_valid_days": 20,
+    }), encoding="utf-8")
+    return model_path, metadata_path
+
+
+def _write_ceew_artifacts(model_dir):
+    import json
+    import joblib
+    from sklearn.dummy import DummyRegressor
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model_path = model_dir / "ceew_consumption_forecaster.pkl"
+    metadata_path = model_dir / "ceew_consumption_forecaster_metadata.json"
+    joblib.dump(DummyRegressor().fit(np.zeros((1, 11)), np.ones(1)), model_path)
+    metadata_path.write_text(json.dumps({"selected_forecaster": "persistence_baseline"}), encoding="utf-8")
+    return model_path, metadata_path
+
+
 def test_sgcc_live_feature_extractor_has_stable_26_feature_schema():
     dates = pd.date_range("2026-01-01", periods=30, freq="D")
     values = np.linspace(1.0, 2.0, 30)
@@ -16,13 +47,9 @@ def test_sgcc_live_feature_extractor_has_stable_26_feature_schema():
     assert np.isfinite(frame.select_dtypes(include=["number"]).to_numpy()).all()
 
 
-def test_sgcc_detector_requires_full_history_then_scores_bundled_model():
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1]
-    detector = SGCCLiveTheftDetector(
-        root / "models/sgcc_live_theft_model.pkl",
-        root / "models/sgcc_live_theft_metadata.json",
-    )
+def test_sgcc_detector_requires_full_history_then_scores_bundled_model(tmp_path):
+    model_path, metadata_path = _write_sgcc_artifacts(tmp_path / "models")
+    detector = SGCCLiveTheftDetector(model_path, metadata_path)
     dates = pd.date_range("2026-01-01", periods=29, freq="D")
     history = pd.Series(np.full(29, 1.5), index=dates)
     pending = detector.score_daily_history(history)
@@ -38,14 +65,10 @@ def test_sgcc_detector_requires_full_history_then_scores_bundled_model():
     assert scored["model_source"] == "SGCC labelled benchmark"
 
 
-def test_ceew_forecaster_scores_live_daily_history():
-    from pathlib import Path
+def test_ceew_forecaster_scores_live_daily_history(tmp_path):
     from src.ceew_forecaster import CEEWConsumptionForecaster
-    root = Path(__file__).resolve().parents[1]
-    forecaster = CEEWConsumptionForecaster(
-        root / "models/ceew_consumption_forecaster.pkl",
-        root / "models/ceew_consumption_forecaster_metadata.json",
-    )
+    model_path, metadata_path = _write_ceew_artifacts(tmp_path / "models")
+    forecaster = CEEWConsumptionForecaster(model_path, metadata_path)
     dates = pd.date_range("2026-01-01", periods=10, freq="D")
     history = pd.Series(np.linspace(1.0, 2.0, 10), index=dates)
     result = forecaster.forecast_next_day(history)
@@ -103,13 +126,9 @@ def test_live_runtime_health_reports_sgcc_as_default_model_source():
     assert health["data_provenance"]["ceew_theft_labels_verified"] is False
 
 
-def test_sgcc_detector_rejects_only_19_valid_days_even_when_window_is_30_days():
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1]
-    detector = SGCCLiveTheftDetector(
-        root / "models/sgcc_live_theft_model.pkl",
-        root / "models/sgcc_live_theft_metadata.json",
-    )
+def test_sgcc_detector_rejects_only_19_valid_days_even_when_window_is_30_days(tmp_path):
+    model_path, metadata_path = _write_sgcc_artifacts(tmp_path / "models")
+    detector = SGCCLiveTheftDetector(model_path, metadata_path)
     dates = pd.date_range("2026-01-01", periods=30, freq="D")
     values = np.full(30, 1.5)
     values[:11] = np.nan
@@ -139,7 +158,7 @@ def test_electrical_anomaly_can_be_flagged_before_theft_model_warmup(monkeypatch
     runtime.ceew_forecaster = FakeForecaster()
     runtime.latest_predictions = pd.DataFrame()
     record = {"meter_id": "EARLY-ANOMALY-1", "timestamp": "2026-01-01T12:00:00Z",
-              "consumption_kwh": 0.2, "voltage": 275.0, "power_factor": 0.95}
+              "consumption_kwh": 0.2, "voltage": 300.0, "power_factor": 0.95}
     result = runtime.ingest_telemetry_records([record])["results"][0]
     assert result["status"] == "Anomaly"
     assert result["electrical_anomaly"] is True

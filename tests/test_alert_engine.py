@@ -3,9 +3,19 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
+import pytest
 
 import src.alert_engine as alert_engine
 from src.alert_engine import _send_telegram, build_alert_messages, send_backend_status_message, send_inspector_welcome_message
+
+
+@pytest.fixture(autouse=True)
+def isolate_telegram_environment(monkeypatch):
+    monkeypatch.delenv("SMARTGRID_TELEGRAM_ADMIN_CHAT_ID", raising=False)
+    monkeypatch.delenv("SMARTGRID_TELEGRAM_CHAT_ID", raising=False)
+    from src.federated import tenant_platform
+
+    monkeypatch.setattr(tenant_platform, "list_clients", lambda: [])
 
 
 def test_build_alert_messages_includes_theft_and_pole_tamper_with_labels() -> None:
@@ -334,7 +344,10 @@ def test_send_telegram_reports_skipped_reason_when_no_matching_recipient(monkeyp
     alert_engine._telegram_last_message.clear()
 
     monkeypatch.setenv("SMARTGRID_TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setenv("SMARTGRID_TELEGRAM_ADMIN_CHAT_ID", "")
     monkeypatch.delenv("SMARTGRID_TELEGRAM_CHAT_ID", raising=False)
+    from src.federated import tenant_platform
+    monkeypatch.setattr(tenant_platform, "list_clients", lambda: [])
     monkeypatch.setattr(
         alert_engine,
         "ensure_users_file",
@@ -348,7 +361,7 @@ def test_send_telegram_reports_skipped_reason_when_no_matching_recipient(monkeyp
     assert result == {
         "provider": "telegram",
         "status": "skipped",
-        "detail": "No inspector chat_id matched the alert areas, and SMARTGRID_TELEGRAM_CHAT_ID fallback is empty.",
+        "detail": "No inspector or admin fallback chat ID is configured for the alert areas.",
     }
 
 

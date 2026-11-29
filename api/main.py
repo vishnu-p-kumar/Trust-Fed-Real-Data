@@ -1117,9 +1117,10 @@ class SmartGridRuntime:
             return {"records": [], "count": 0, "summary": {"count": 0, "average_risk_score": 0.0, "average_theft_probability": 0.0, "critical_areas": 0}, "heatmap_path": "./theft_heatmap.html"}
         theft_frame = latest.loc[latest["status"] == "Electricity Theft"].copy()
         display_frame = theft_frame if not theft_frame.empty else latest
-        theft_records = display_frame.sort_values(
+        theft_records = _prioritize_sticky_meter(
+            display_frame,
+            self.sticky_theft_meter_id,
             [column for column in ["risk_score", "theft_probability"] if column in display_frame],
-            ascending=False,
         ).head(limit).copy()
         theft_records = theft_records.drop(columns=["source", "model_theft_probability", "model_source"], errors="ignore")
         reasons: list[str] = []

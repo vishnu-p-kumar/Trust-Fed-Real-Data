@@ -13,11 +13,11 @@ def test_authenticate_user_requires_configured_admin_and_supports_inspector(tmp_
     users_path = tmp_path / "users.json"
     monkeypatch.setenv("SMARTGRID_ADMIN_PASSWORD", "unit-test-admin-password")
 
-    inspector = create_inspector("Field One", "inspector1", "secret123", "Area A", "1242950500", path=users_path)
+    inspector = create_inspector("Field One", "field.one1@gmail.com", "secret123", "Area A", "1242950500", path=users_path)
     admin = authenticate_user("admin@gmail.com", "unit-test-admin-password", path=users_path)
-    field_user = authenticate_user("inspector1", "secret123", path=users_path)
+    field_user = authenticate_user("field.one1@gmail.com", "secret123", path=users_path)
 
-    assert inspector["username"] == "inspector1"
+    assert inspector["username"] == "field.one1@gmail.com"
     assert inspector["assigned_area"] == "Area A"
     assert inspector["chat_id"] == "1242950500"
     assert admin is not None
