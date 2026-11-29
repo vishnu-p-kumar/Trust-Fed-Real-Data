@@ -56,6 +56,40 @@ Keeping raw training data on a client can reduce central collection of sensitive
 
 This repository's tenant platform is a prototype. Its SQLite-backed coordinator and API are not equivalent to a mature distributed deployment with hardened key management, independently verified secure aggregation, privacy accounting, resilience, and operational governance. Do not describe it as guaranteed anonymous or differentially private. Differential privacy must be explicitly enabled and accounted for to support a privacy claim.
 
+### How blockchain-style audit is used
+
+The application currently uses a local append-only hash chain for its active audit trail; it does not currently send events to a running blockchain network. Federated client actions such as client creation/status changes, dataset metadata registration, round creation, update acceptance or rejection, and aggregation are recorded in the tenant platform's SQLite audit table. Each event hash is calculated from the previous event hash plus the event type, actor, timestamp, and canonical JSON payload. Verification recalculates the chain from its initial all-zero hash and reports whether the recorded events still link together.
+
+This makes edits to a recorded event detectable when the verifier has a trustworthy copy of the expected chain head. It does not prevent a database administrator from rewriting the entire local database and recomputing every hash, and it does not provide peer consensus, independent organizational control, or confidentiality. It is an integrity check and audit trail, not a distributed blockchain.
+
+The project also includes a separate Hyperledger Fabric chaincode starter in blockchain/fabric-chaincode/main.go. Its RecordUpdate operation would store a round ID, client ID, 64-character update hash, model version, and timestamp under a composite key; ReadUpdate retrieves that commitment. The commitment is intended to prove which update hash was recorded without placing raw meter rows or model weights on the ledger. The chaincode is source code only: no Fabric peers, orderer, channel, identities, deployment, or application integration are provisioned. Therefore Fabric is not active when the dashboard runs.
+
+### Demonstrate the active audit chain
+
+1. Start the project using the normal local setup in README.md and sign in to the admin dashboard.
+2. Use the admin workflow to create a federated client or round, or submit a client update, so the platform writes audit events.
+3. While signed in, open the browser developer console on the dashboard and run:
+
+   ```javascript
+   fetch('/api/admin/audit').then(response => response.json()).then(console.log)
+   ```
+
+   The authenticated endpoint returns recent events and a verification object. A valid chain reports verification.valid as true and includes the number of events checked. The route is implemented in api/main.py and requires an administrator session.
+
+For a separate local demonstration of the hash-chain primitive, run this from the project root in PowerShell. It creates an isolated demo database under reports and does not modify the application's federated database:
+
+```powershell
+python -c "from src.federated.blockchain_ledger import HashLinkedLedger; ledger=HashLinkedLedger('reports/blockchain-ledger-demo.db'); print(ledger.append({'event':'federated_round.created','round_id':'demo-1'})); print(ledger.append({'event':'model_update.recorded','round_id':'demo-1','client_id':'client-a','update_hash':'example-hash'})); print('chain valid:', ledger.verify()); print(ledger.records())"
+```
+
+The output should show consecutive heights, each block's previous hash and hash, and chain valid: True. To demonstrate tamper detection, change a stored payload while keeping it valid JSON, then verify again:
+
+```powershell
+python -c "import sqlite3; from src.federated.blockchain_ledger import HashLinkedLedger; path='reports/blockchain-ledger-demo.db'; db=sqlite3.connect(path); db.execute('UPDATE blocks SET payload = ? WHERE height = ?', ('0', 1)); db.commit(); db.close(); print('chain valid after edit:', HashLinkedLedger(path).verify())"
+```
+
+The second command should print False because the stored content no longer matches its recorded hash. Recreate or remove this demo database before repeating the first command if you want to start again. This local exercise demonstrates tamper detection for the hash chain; it does not demonstrate Hyperledger Fabric consensus or production blockchain security. A Fabric demonstration would require first deploying the chaincode to a configured Fabric test network and invoking RecordUpdate and ReadUpdate through a Fabric client.
+
 ### Research runner versus tenant platform
 
 The research experiment simulates clients and attackers to compare methods under controlled conditions. The tenant platform provides API and database flows for registered clients to submit updates. One is an evaluation harness; the other is an enrollment/update prototype. Their metrics, threat models, credentials, storage, and aggregation configuration are not interchangeable.
@@ -70,5 +104,8 @@ A federated metric is meaningful only with its data source, split strategy, numb
 - Federated experiment, methods, metrics: src/federated/experiment.py
 - Aggregators and trust logic: src/federated/aggregators.py, src/federated/trust.py
 - Client platform, persistence, and update checks: src/federated/tenant_platform.py
+- Active local audit chain: src/federated/tenant_platform.py and api/main.py at /api/admin/audit
+- Hash-linked ledger primitive: src/federated/blockchain_ledger.py
+- Fabric chaincode starter (not deployed or integrated): blockchain/fabric-chaincode/README.md and main.go
 - Weather source and fallback: src/weather_api.py and api/main.py
 - Weather dashboard: dashboard/weather_impact.html
