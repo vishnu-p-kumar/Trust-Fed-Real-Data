@@ -32,6 +32,7 @@ The project includes prototype research utilities for robust aggregation, trust 
 - [Final functional audit](docs/FINAL_FUNCTIONAL_AUDIT_2026-11-01.md)
 - [Limitations and security](#limitations-and-security)
 - [Further documentation](#further-documentation)
+- [Study guides](#study-guides)
 
 ## What the application does
 
@@ -410,6 +411,15 @@ Consult each script's help for required inputs and output paths. The live SGCC/C
 - Do not use model outputs alone to accuse a customer or take enforcement action. Require evidence and human review.
 - Do not commit `.env`, credentials, customer readings, dataset archives, client secrets or other private information.
 
+## Study guides
+
+The project study guides explain the implemented models and main dashboard features, including their data flow, design choices, alternatives, and limitations:
+
+- [Model guide](model.md) — live and demonstration models, their inputs, selection rationale, and alternatives.
+- [Part 1: Meter intelligence](part%20study%20folder/Part%201.md) — electricity theft detection, anomaly detection, and demand forecasting.
+- [Part 2: Operations and insights](part%20study%20folder/Part2.md) — energy efficiency, pole monitoring, Bengaluru heat map, Alert Center, and reports.
+- [Part 3: Federated and weather features](part%20study%20folder/Part3.md) — federated research, Weather Impact Analysis, and registered federated clients.
+
 ## Further documentation
 
 - [Architecture](docs/ARCHITECTURE.md) · [Method](docs/METHOD.md) · [Experiments](docs/EXPERIMENTS.md)
@@ -576,7 +586,3 @@ The API health check is available at `http://127.0.0.1:8000/health`. The default
 ### Default live model artifact versus legacy demo artifacts
 
 `models/sgcc_live_theft_model.pkl` and `models/sgcc_live_theft_metadata.json` are the default live theft-detection artifacts, trained from SGCC only. `models/ceew_consumption_forecaster.pkl` and its metadata are the default CEEW forecasting artifacts. The older `random_forest.pkl`, `xgboost_model.pkl`, `isolation_forest.pkl`, `transformer_forecaster.pt` and their metadata are retained only for the explicitly selected legacy synthetic demo path; their metadata now marks `legacy_synthetic_demo_only`, and the default live runtime does not load them. Generated synthetic CSVs and local SQLite state are intentionally not pre-populated in the release; the optional demo command creates its own data, and the runtime creates databases as needed.
-#   T r u s t - F e d - R e a l - D a t a  
- #   T r u s t - F e d - R e a l - D a t a  
- #   T r u s t - F e d - R e a l - D a t a  
- 
