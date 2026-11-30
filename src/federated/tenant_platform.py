@@ -19,17 +19,20 @@ def _unit_interval(value: Any) -> float:
     return max(0.0, min(1.0, number))
 
 
-def _score_from_evidence(integrity: Any, similarity: Any, validation_auc: Any, poisoning: Any) -> float:
+def _score_from_evidence(
+    integrity: Any, similarity: Any, validation_auc: Any, poisoning: Any, marked_fraction: float = 0.0,
+) -> float:
     integrity_score = _unit_interval(integrity)
     similarity_score = _unit_interval(similarity)
     auc = _unit_interval(validation_auc)
-    validation_score = _unit_interval((auc - 0.5) / 0.2)
     poisoning_score = _unit_interval(poisoning)
     return _unit_interval(
         0.20 * integrity_score
         + 0.15 * similarity_score
-        + 0.50 * validation_score
+        + 0.50 * auc
         + 0.15 * (1.0 - poisoning_score)
+        # Keep the CSV marker penalty visible even when coordinator evidence dominates the risk.
+        - 0.50 * _unit_interval(marked_fraction)
     )
 
 def db_path() -> Path:
@@ -68,7 +71,8 @@ def init_db():
           round_id TEXT NOT NULL, score REAL NOT NULL, integrity REAL NOT NULL,
           similarity REAL NOT NULL, validation REAL NOT NULL, validation_accuracy REAL NOT NULL DEFAULT 0.0,
           poisoning REAL NOT NULL,
-          weight REAL NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL
+          weight REAL NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL,
+          source TEXT NOT NULL DEFAULT 'federated', filename TEXT
         );
         CREATE TABLE IF NOT EXISTS federated_rounds(
           round_id TEXT PRIMARY KEY, status TEXT NOT NULL, model_version INTEGER NOT NULL,
@@ -102,13 +106,15 @@ def init_db():
         );
         """)
         # Add the validation schema to databases created by earlier app versions.
-        migrations = {
-            "clients": ("telegram_chat_id", "TEXT NOT NULL DEFAULT ''"),
-            "client_trust": ("validation_accuracy", "REAL NOT NULL DEFAULT 0.0"),
-            "global_model": ("feature_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
-            "federated_update_payloads": ("feature_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
-        }
-        for table, (column, definition) in migrations.items():
+        migrations = (
+            ("clients", "telegram_chat_id", "TEXT NOT NULL DEFAULT ''"),
+            ("client_trust", "validation_accuracy", "REAL NOT NULL DEFAULT 0.0"),
+            ("client_trust", "source", "TEXT NOT NULL DEFAULT 'federated'"),
+            ("client_trust", "filename", "TEXT"),
+            ("global_model", "feature_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("federated_update_payloads", "feature_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
+        )
+        for table, column, definition in migrations:
             existing={row[1] for row in c.execute(f"PRAGMA table_info({table})")}
             if column not in existing:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
@@ -283,10 +289,9 @@ def submit_update_with_secret(client_id, signature, round_id, weights, bias, sam
         # differently corrupted files receive different scores. Coordinator AUC
         # remains an independent signal and can increase the poisoning estimate.
         marker_poisoning=int(poisoned_row_count)/int(sample_count)
-        validation_poisoning=1.0 if validation<0.5 else _unit_interval((0.55-validation)/0.10)
+        validation_poisoning=_unit_interval((0.55-validation)/0.55)
         poisoning=max(marker_poisoning,validation_poisoning)
-        validation_score=_unit_interval((validation-0.5)/0.20)
-        score=_score_from_evidence(integrity,similarity,validation,poisoning)
+        score=_score_from_evidence(integrity,similarity,validation,poisoning,marker_poisoning)
         if int(poisoned_row_count)>0:
             accepted=False
             reason=f"client_reported_poison_marker:{int(poisoned_row_count)} rows"
@@ -304,11 +309,12 @@ def submit_update_with_secret(client_id, signature, round_id, weights, bias, sam
             float(validation_accuracy),poisoning,0.0,reason,time.time()))
         c.execute("INSERT INTO federated_update_payloads(update_id,weights_json,bias,feature_columns_json) VALUES(?,?,?,?)",
                   (update_id,json.dumps(vector.tolist()),float(bias),json.dumps(feature_columns)))
-        audit(c,"model_update."+reason,client_id,{"round_id":round_id,"update_id":update_id,"hash":update_hash,"trust":score})
+        audit(c,"model_update."+reason,client_id,{"round_id":round_id,"update_id":update_id,"hash":update_hash,
+              "trust":score,"validation_auc":validation,"marked_fraction":marker_poisoning})
         return {"update_id":update_id,"round_id":round_id,"client_id":client_id,"accepted":accepted,
                 "trust_score":score,"integrity":integrity,"similarity":similarity,"validation_auc":validation,
                 "validation_accuracy":float(validation_accuracy),
-                "validation_score":validation_score,"poisoning":poisoning,"poisoned_row_count":int(poisoned_row_count),
+                "validation_score":validation,"poisoning":poisoning,"poisoned_row_count":int(poisoned_row_count),
                 "aggregation_weight":0.0,"reason":reason,"update_hash":update_hash,
                 "weights":vector.tolist(),"bias":float(bias),"sample_count":int(sample_count)}
 
@@ -589,6 +595,28 @@ def list_client_updates(client_id):
         return [dict(r) for r in c.execute("""SELECT update_id,round_id,update_hash,signature_valid,accepted,
           trust_score,aggregation_weight,sample_count,reason,created_at FROM model_updates
           WHERE client_id=? ORDER BY created_at DESC LIMIT 100""",(client_id,))]
+
+
+def record_live_pattern_trust(
+    client_id: str, filename: str, sha256: str, pattern: str, *, accepted: bool,
+    score: float, validation_auc: float, validation_accuracy: float,
+) -> str:
+    event_id = "LIVE-" + uuid.uuid4().hex[:12].upper()
+    reason = "live_pattern_accepted" if accepted else "live_pattern_validation_rejected"
+    with connect() as c:
+        c.execute(
+            """INSERT INTO client_trust(client_id,round_id,score,integrity,similarity,validation,
+               validation_accuracy,poisoning,weight,reason,created_at,source,filename)
+               VALUES(?,?,?,1,0,?,?,0,0,?,?,?,?)""",
+            (client_id, event_id, score, validation_auc, validation_accuracy, reason, time.time(),
+             "live_theft", filename),
+        )
+        audit(c, "theft_pattern." + ("accepted" if accepted else "validation_rejected"), client_id, {
+            "event_id": event_id, "pattern": pattern, "filename": filename, "sha256": sha256,
+            "trust": score, "validation_auc": validation_auc,
+        })
+    return event_id
+
 
 def list_trust(client_id=None):
     with connect() as c:

@@ -4,6 +4,7 @@ import argparse
 import math
 import os
 import random
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,14 +13,22 @@ import requests
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.synthetic_theft_profiles import PATTERN_DEMO_METERS, daily_energy_kwh, legacy_decline_factor
+
+
 AREAS = {
-    "Whitefield": (12.9698, 77.7499),
-    "Koramangala": (12.9279, 77.6271),
-    "Electronic City": (12.8452, 77.6602),
-    "Indiranagar": (12.9784, 77.6408),
-    "Jayanagar": (12.9250, 77.5938),
-    "Hebbal": (13.0358, 77.5970),
+    "Whitefield": ("Bengaluru Far East", 12.9698, 77.7499),
+    "Koramangala": ("Bengaluru Southeast", 12.9279, 77.6271),
+    "Electronic City": ("Bengaluru Outer South", 12.8452, 77.6602),
+    "Indiranagar": ("Bengaluru East", 12.9784, 77.6408),
+    "Jayanagar": ("Bengaluru South", 12.9250, 77.5938),
+    "Hebbal": ("Bengaluru North", 13.0358, 77.5970),
 }
+# Exchange pole slots to spread the pattern meters across regions and keep six slots per pole.
+METER_SLOT_SWAPS = {4: 13, 13: 4, 8: 19, 19: 8, 9: 31, 31: 9}
 ANOMALY_METER_NUMBERS = {5, 15, 25, 35, 45, 55}
 THEFT_DEMO_METER_NUMBERS = {1, 2}
 REQUIRED_CLASSIFIER_HISTORY_DAYS = 30
@@ -38,14 +47,18 @@ def load_local_env() -> None:
 
 def meter_profile(index: int, seed: int) -> dict[str, object]:
     rng = random.Random(seed + index * 7919)
-    theft_demo = index + 1 in THEFT_DEMO_METER_NUMBERS
-    pole_number = index // 6 + 1
+    meter_number = index + 1
+    meter_id = f"SIM-MTR-{meter_number:04d}"
+    theft_demo = meter_number in THEFT_DEMO_METER_NUMBERS
+    slot = METER_SLOT_SWAPS.get(meter_number, meter_number)
+    pole_number = (slot - 1) // 6 + 1
     area = list(AREAS)[(pole_number - 1) % len(AREAS)]
-    latitude, longitude = AREAS[area]
+    region, latitude, longitude = AREAS[area]
     theft_high_risk_demo = index + 1 == 1
     return {
-        "meter_id": f"SIM-MTR-{index + 1:04d}",
+        "meter_id": meter_id,
         "area": area,
+        "region": region,
         "latitude": latitude + rng.uniform(-0.003, 0.003),
         "longitude": longitude + rng.uniform(-0.003, 0.003),
         "daily_kwh": 18.0 if theft_demo else rng.uniform(4.5, 18.0),
@@ -56,6 +69,7 @@ def meter_profile(index: int, seed: int) -> dict[str, object]:
         "usage_profile": rng.choice(("residential", "residential", "commercial", "small_industry")),
         "anomaly_demo": index + 1 in ANOMALY_METER_NUMBERS,
         "theft_demo": theft_demo,
+        "theft_pattern": PATTERN_DEMO_METERS.get(meter_id),
         "theft_high_risk_demo": theft_high_risk_demo,
         "seed": seed + index * 7919,
     }
@@ -69,7 +83,12 @@ def make_reading(profile: dict[str, object], timestamp: datetime, interval_secon
     else:
         voltage = max(205.0, min(252.0, float(profile["voltage"]) + rng.uniform(-4.0, 4.0)))
         power_factor = max(0.68, min(0.999, float(profile["power_factor"]) + rng.uniform(-0.025, 0.015)))
-    if daily_total is None:
+    if daily_total is None and profile.get("theft_pattern"):
+        day = timestamp.astimezone(timezone.utc).date()
+        total = daily_energy_kwh(day, float(profile["daily_kwh"]), int(profile["seed"]), profile["theft_pattern"])
+        consumption = total * interval_seconds / 86400.0
+        power_kw = total / 24.0
+    elif daily_total is None:
         hour = timestamp.astimezone(timezone.utc).hour
         daily_shape = 1.0 + 0.48 * math.cos((hour - 18.0) * 2.0 * math.pi / 24.0)
         power_kw = float(profile["daily_kwh"]) / 24.0 * daily_shape * rng.uniform(0.88, 1.12)
@@ -96,10 +115,11 @@ def make_reading(profile: dict[str, object], timestamp: datetime, interval_secon
         "wind_speed": round(rng.uniform(0.0, 18.0), 1),
         "weather_condition": "rain" if rainfall > 0.4 else "cloudy" if humidity > 70 else "clear",
         "area": profile["area"],
-        "region": "Bengaluru",
+        "region": profile["region"],
         "latitude": profile["latitude"],
         "longitude": profile["longitude"],
         "source": "synthetic_live_demo",
+        "synthetic_daily_total": daily_total is not None,
         "pole_id": profile["pole_id"],
         "transformer_id": profile["transformer_id"],
         "usage_profile": profile["usage_profile"],
@@ -114,7 +134,7 @@ def post_batches(session: requests.Session, api_base: str, readings: list[dict[s
         if response.status_code == 401:
             login(session, api_base)
             response = session.post(f"{api_base}/api/telemetry/readings", json=batch, timeout=90)
-        if not response.ok:
+        if not 200 <= response.status_code < 300:
             raise RuntimeError(f"Telemetry batch failed ({response.status_code}): {response.text[:1200]}")
         accepted += int(response.json().get("accepted_readings", len(batch)))
     return accepted
@@ -145,9 +165,13 @@ def send_warmup(session: requests.Session, api_base: str, profiles: list[dict[st
         for day_offset in range(days, 0, -1):
             day = today - timedelta(days=day_offset)
             weekday_factor = 0.91 if day.weekday() >= 5 else 1.0
-            if profile.get("theft_demo"):
+            if profile.get("theft_pattern"):
+                daily_total = daily_energy_kwh(
+                    day, float(profile["daily_kwh"]), int(profile["seed"]), profile["theft_pattern"]
+                )
+            elif profile.get("theft_demo"):
                 progress = (days - day_offset) / max(days - 1, 1)
-                consumption_factor = max(0.02, 1.0 - 0.98 * progress)
+                consumption_factor = legacy_decline_factor(progress)
                 daily_total = float(profile["daily_kwh"]) * consumption_factor * weekday_factor * rng.uniform(0.97, 1.03)
             else:
                 daily_total = float(profile["daily_kwh"]) * weekday_factor * rng.uniform(0.9, 1.1)
@@ -222,15 +246,24 @@ def run() -> None:
             flush=True,
         )
 
-    theft_demo_profiles = [profile for profile in profiles if profile.get("theft_demo")]
-    if history_is_complete and target_history_days and theft_demo_profiles:
-        print("Refreshing the labeled synthetic theft scenarios for two stable demo meters.", flush=True)
-        send_warmup(session, api_base, theft_demo_profiles, REQUIRED_CLASSIFIER_HISTORY_DAYS)
+    refresh_profiles = [
+        profile for meter_number, profile in enumerate(profiles, 1)
+        if profile["theft_demo"] or profile["theft_pattern"] or meter_number in METER_SLOT_SWAPS
+    ]
+    if history_is_complete and target_history_days and refresh_profiles:
+        print("Refreshing the synthetic theft scenario and relocated meter histories.", flush=True)
+        send_warmup(session, api_base, refresh_profiles, REQUIRED_CLASSIFIER_HISTORY_DAYS)
 
+    pattern_profiles = [profile for profile in profiles if profile.get("theft_pattern")]
+    completed_through = datetime.now(timezone.utc).date() - timedelta(days=1)
     while True:
         timestamp = datetime.now(timezone.utc).replace(microsecond=0)
         readings = [make_reading(profile, timestamp, args.interval_seconds) for profile in profiles]
         try:
+            yesterday = timestamp.date() - timedelta(days=1)
+            if target_history_days and pattern_profiles and yesterday > completed_through:
+                send_warmup(session, api_base, pattern_profiles, min((yesterday - completed_through).days, target_history_days))
+                completed_through = yesterday
             accepted = post_batches(session, api_base, readings)
             print(f"{timestamp.isoformat()} synthetic live readings accepted: {accepted:,}/{len(profiles):,}.", flush=True)
         except (requests.RequestException, RuntimeError) as error:

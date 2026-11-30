@@ -50,6 +50,15 @@
             <div>Global model weights: <pre id="model" class="small mt-2">Loading…</pre></div>
           </section>
 
+          <section class="panel mb-3">
+            <h5>Live theft pattern training</h5>
+            <p class="muted">Upload a labeled daily consumption CSV from the teft folder. Each demo meter can be flagged only after its matching upload in the current server session.</p>
+            <form id="theftPatternForm" class="row g-2">
+              <div class="col-md-8"><label for="theftPatternFile" class="form-label">Theft pattern CSV</label><input id="theftPatternFile" class="form-control" type="file" accept=".csv,text/csv" required /></div>
+              <div class="col-md-4 d-flex align-items-end"><button id="theftPatternButton" class="btn btn-info w-100">Train live detector</button></div>
+              <div class="col-12"><div id="theftPatternStatus" class="small" role="status"></div></div>
+            </form>
+          </section>
           <section class="panel mb-3"><h5>Registered local datasets (metadata only)</h5><div id="datasets" class="small muted">Loading…</div></section>
           <section class="panel mb-3">
             <h5>Federated update history</h5>
@@ -57,7 +66,7 @@
           </section>
           <section class="panel">
             <h5>Trust history</h5>
-            <div class="table-responsive"><table class="table table-sm"><thead><tr><th>Round</th><th>Score</th><th>Integrity</th><th>Similarity</th><th>Poisoning</th><th>Weight</th><th>Reason</th></tr></thead><tbody id="history"></tbody></table></div>
+            <div class="table-responsive"><table class="table table-sm"><thead><tr><th>Round or upload</th><th>Score</th><th>Integrity</th><th>Similarity</th><th>Poisoning</th><th>Weight</th><th>Reason</th></tr></thead><tbody id="history"></tbody></table></div>
           </section>
         </div>
 
@@ -66,7 +75,8 @@
           <section class="panel">
             <h5>Data protection</h5>
             <ul class="small muted">
-              <li>Raw CSV records are processed in your browser and are not uploaded.</li>
+              <li>Federated learning CSVs are processed in your browser.</li>
+              <li>Live theft pattern CSVs are sent to the server for training. The trained classifiers are kept in memory until restart.</li>
               <li>The coordinator receives model parameters, feature names, sample count, round ID, and any is_poisoned marker count. It checks model quality against its labeled reference data.</li>
               <li>The coordinator calculates validation AUC independently; the CSV marker is a reported signal.</li>
               <li>Browser training uses your signed-in client session; no agent secret or command line is needed.</li>
@@ -76,7 +86,7 @@
       </div>
       <div id="error" class="text-danger mt-3" role="alert"></div>
     </main>
-    <script src="app.js?v=client-trust-score-v3"></script>
+    <script src="app.js?v=client-upload-trust-v2"></script>
     <script>
       (() => {
         const button = document.getElementById("themeToggle");

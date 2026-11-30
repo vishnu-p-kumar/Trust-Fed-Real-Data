@@ -83,7 +83,7 @@
         <h3>Electricity Theft Panel</h3>
         <p>Positive theft detections when present; otherwise, the highest-risk meter candidates with their current classification.</p>
         <div class="filter-bar">
-          <input class="form-control" id="theftSearch" type="search" placeholder="Search meter or area" />
+          <input class="form-control" id="theftSearch" type="search" placeholder="Search meter, region, area or pattern" />
           <select class="form-select" id="theftAreaFilter">
             <option value="all">All areas</option>
           </select>
@@ -104,6 +104,7 @@
               <th>Risk Score</th>
               <th>Theft Probability</th>
               <th>Classification</th>
+              <th>Detected Pattern</th>
               <th>Detection Time</th>
             </tr>
           </thead>
@@ -151,7 +152,9 @@
             const matchesSearch =
               !search ||
               String(record.meter_id || "").toLowerCase().includes(search) ||
-              String(record.area || "").toLowerCase().includes(search);
+              String(record.region || "").toLowerCase().includes(search) ||
+              String(record.area || "").toLowerCase().includes(search) ||
+              String(record.theft_pattern || "").toLowerCase().includes(search);
             const matchesArea = area === "all" || record.area === area;
             return matchesSearch && matchesArea;
           });
@@ -168,7 +171,7 @@
           const body = document.getElementById("theftTableBody");
           const records = filteredRecords();
           if (!records.length) {
-            body.innerHTML = '<tr><td colspan="9"><div class="empty-state">No meter candidates match the current filters.</div></td></tr>';
+            body.innerHTML = '<tr><td colspan="10"><div class="empty-state">No meter candidates match the current filters.</div></td></tr>';
             return;
           }
           body.innerHTML = records
@@ -183,6 +186,7 @@
                   <td><span class="severity-pill ${escapeHTML(String(record.risk_level || "low").toLowerCase())}">${SmartGridDashboard.formatDecimal(record.risk_score || 0, 1)}</span></td>
                   <td>${SmartGridDashboard.formatDecimal(Number(record.theft_probability || 0) * 100, 1)}%</td>
                   <td>${escapeHTML(record.status || "Normal")}</td>
+                  <td>${escapeHTML(record.theft_pattern || "—")}</td>
                   <td>${escapeHTML(String(record.timestamp || "").replace("T", " ").slice(0, 19))}</td>
                 </tr>
               `

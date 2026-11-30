@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -11,6 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from threading import Lock, Thread
 from typing import Any
+from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
@@ -66,6 +68,14 @@ from src.federated import tenant_platform
 from src.investigation.case_manager import CaseManager
 from src.train_models import train_all_models
 from src.sgcc_live_model import SGCCLiveTheftDetector, train_sgcc_live_model
+from src.live_theft_patterns import (
+    MAX_CSV_BYTES,
+    PatternModel,
+    PatternTraining,
+    match_pattern,
+    train_pattern,
+)
+from src.synthetic_theft_profiles import PATTERN_DEMO_METERS, THEFT_PATTERNS
 from src.ceew_forecaster import CEEWConsumptionForecaster, train_ceew_forecaster
 from src.transformer_forecasting import forecast_transformer_horizons
 from src.weather_api import WeatherService
@@ -98,6 +108,7 @@ SYNTHETIC_THEFT_DEMO_PROBABILITIES = {
 }
 SYNTHETIC_THEFT_DEMO_METER_IDS = set(SYNTHETIC_THEFT_DEMO_PROBABILITIES)
 SYNTHETIC_MAX_THEFT_METERS = 4
+CLIENT_THEFT_PATTERN_DETECTOR = "Client-trained daily consumption patterns"
 
 
 class MeterReading(BaseModel):
@@ -147,6 +158,7 @@ class TelemetryReading(BaseModel):
     latitude: float | None = None
     longitude: float | None = None
     source: str = "meter_telemetry"
+    synthetic_daily_total: bool = False
     pole_id: str | None = None
     transformer_id: str | None = None
     usage_profile: str = "residential"
@@ -320,6 +332,7 @@ class SmartGridRuntime:
         self.paths = ensure_project_dirs()
         self.weather_service = WeatherService()
         self.lock = Lock()
+        self.telemetry_lock = Lock()
         self._health_payload_cache: dict[str, Any] | None = None
         self._health_payload_cached_at = 0.0
         self.update_interval = int(os.getenv("SMARTGRID_UPDATE_INTERVAL", "4"))
@@ -331,6 +344,7 @@ class SmartGridRuntime:
         self.sgcc_live_model_path = self.paths.model_dir / "sgcc_live_theft_model.pkl"
         self.sgcc_live_metadata_path = self.paths.model_dir / "sgcc_live_theft_metadata.json"
         self.live_detector: SGCCLiveTheftDetector | None = None
+        self.theft_pattern_models: dict[str, PatternModel] = {}
         self.telemetry_history: dict[str, pd.DataFrame] = {}
         self.ceew_forecaster: CEEWConsumptionForecaster | None = None
         self.ceew_forecast_model_path = self.paths.model_dir / "ceew_consumption_forecaster.pkl"
@@ -576,7 +590,7 @@ class SmartGridRuntime:
                             self.latest_predictions.loc[index, "status"] = "Normal"
                         self.latest_predictions.loc[index, "is_anomaly"] = int(anomaly_score >= 0.7)
                         self.latest_predictions.loc[index, "electrical_anomaly"] = bool(anomaly_score >= 0.7)
-                    if row.get("status") == "Electricity Theft" and not any(
+                    if row.get("status") == "Electricity Theft" and pd.isna(row.get("theft_pattern")) and not any(
                         item["finding_type"] == "theft" and item.get("active")
                         for item in self.synthetic_incident_latches.values()
                         if item.get("meter_id") == meter_key
@@ -626,6 +640,7 @@ class SmartGridRuntime:
     def bootstrap(self) -> None:
         self._load_synthetic_incident_latches()
         if self.live_mode:
+            self.theft_pattern_models = {}
             raw_sgcc = self.paths.root / "datasets" / "sgcc" / "raw" / "sgcc_data.csv"
             if not self.sgcc_live_model_path.exists() or not self.sgcc_live_metadata_path.exists():
                 if not raw_sgcc.exists():
@@ -696,18 +711,11 @@ class SmartGridRuntime:
                 restored = []
                 for meter_id, history in self.telemetry_history.items():
                     daily = history.assign(day=history["timestamp"].dt.floor("D")).groupby("day")["consumption_kwh"].sum(min_count=1)
-                    score = self.live_detector.score_daily_history(daily)
                     latest = history.sort_values("timestamp").iloc[-1].to_dict()
+                    score = self._live_theft_baseline(meter_id, latest.get("source"), daily)
                     restored.append(self._live_prediction_record(meter_id, latest, score))
                 self._apply_synthetic_scenarios(restored)
-                restored_predictions = pd.DataFrame(restored)
-                if os.getenv("SMARTGRID_SYNTHETIC_LIVE_METERS", "0") == "1":
-                    restored_predictions = limit_theft_alerts(
-                        restored_predictions,
-                        max_alerts=SYNTHETIC_MAX_THEFT_METERS,
-                        preferred_meter_id="SIM-MTR-0001",
-                    )
-                self.latest_predictions = restored_predictions
+                self.latest_predictions = self._limit_synthetic_baseline_alerts(pd.DataFrame(restored))
                 if self.ceew_forecaster:
                     restored_forecasts = []
                     for meter_id, history in self.telemetry_history.items():
@@ -995,7 +1003,7 @@ class SmartGridRuntime:
         return to_builtin({
             "type": "live_tick",
             "overview": self.overview_payload(),
-            "theft": self.theft_payload(limit=8),
+            "theft": self.theft_payload(),
             "weather": self.weather_payload(),
             "meters": self.meter_payload(limit=16),
             "risk": self.risk_scores_payload(limit=12),
@@ -1069,6 +1077,7 @@ class SmartGridRuntime:
             "meter_id",
             "timestamp",
             "area",
+            "region",
             "pole_id",
             "latitude",
             "longitude",
@@ -1082,6 +1091,7 @@ class SmartGridRuntime:
             "risk_level",
             "efficiency_score",
             "model_theft_probability",
+            "theft_pattern",
             "synthetic_finding_type",
             "status",
         ]
@@ -1125,8 +1135,11 @@ class SmartGridRuntime:
         theft_records = theft_records.drop(columns=["source", "model_theft_probability", "model_source"], errors="ignore")
         reasons: list[str] = []
         for _, row in theft_records.iterrows():
-            explanation = explain_prediction(pd.DataFrame([row]))
-            reasons.append(explanation.get("summary", ""))
+            pattern = row.get("theft_pattern")
+            if pd.notna(pattern):
+                reasons.append(f"The 30-day consumption history matched the client-trained {pattern.lower()} pattern.")
+            else:
+                reasons.append(explain_prediction(pd.DataFrame([row])).get("summary", ""))
         theft_records["reason"] = reasons
 
         summary_frame = theft_frame if not theft_frame.empty else theft_records
@@ -1325,6 +1338,18 @@ class SmartGridRuntime:
             self._health_payload_cached_at = time.monotonic()
         return payload
 
+    def _live_theft_baseline(self, meter_id: str, source: str | None, daily: pd.Series) -> dict[str, Any]:
+        score = self.live_detector.score_daily_history(daily)
+        if source == "synthetic_live_demo" and meter_id in PATTERN_DEMO_METERS:
+            # These five scenarios only raise theft through their uploaded classifier.
+            return {
+                **score,
+                "status": "Normal" if score.get("ready") else "Insufficient History",
+                "theft_probability": 0.0,
+                "detection_model": CLIENT_THEFT_PATTERN_DETECTOR,
+            }
+        return score
+
     def _live_prediction_record(self, meter_id: str, latest: dict[str, Any], score: dict[str, Any]) -> dict[str, Any]:
         probability = score.get("theft_probability")
         status = str(score.get("status", "Insufficient History"))
@@ -1370,7 +1395,9 @@ class SmartGridRuntime:
             "is_anomaly": int(status == "Anomaly"),
             "electrical_anomaly": bool(score.get("electrical_anomaly", False)),
             "status": status,
-            "detection_model": "SGCC 30-day consumption profile" if score.get("ready") else "warm-up / rule-based anomaly monitor",
+            "detection_model": score.get("detection_model") or (
+                "SGCC 30-day consumption profile" if score.get("ready") else "warm-up / rule-based anomaly monitor"
+            ),
             "history_days": int(score.get("history_days", 0)),
             "valid_days": int(score.get("valid_days", 0)),
             "required_history_days": int(score.get("required_history_days", 30)),
@@ -1378,6 +1405,91 @@ class SmartGridRuntime:
             "next_day_forecast_kwh": (score.get("forecast") or {}).get("predicted_consumption_kwh"),
             "forecast_source": (score.get("forecast") or {}).get("training_dataset"),
         }
+
+    @staticmethod
+    def _limit_synthetic_baseline_alerts(predictions: pd.DataFrame) -> pd.DataFrame:
+        if predictions.empty:
+            return predictions
+        synthetic = predictions["source"].eq("synthetic_live_demo")
+        baseline = synthetic & predictions.get("theft_pattern", pd.Series(None, index=predictions.index)).isna()
+        capped = limit_theft_alerts(
+            predictions.loc[baseline], max_alerts=SYNTHETIC_MAX_THEFT_METERS, preferred_meter_id="SIM-MTR-0001"
+        )
+        return pd.concat([capped, predictions.loc[~baseline]]).sort_index()
+
+    @staticmethod
+    def _apply_theft_pattern(
+        record: dict[str, Any], daily: pd.Series, models: dict[str, PatternModel],
+    ) -> None:
+        if not models or record.get("source") != "synthetic_live_demo":
+            return
+        expected = PATTERN_DEMO_METERS.get(str(record["meter_id"]))
+        if expected is not None:
+            if expected not in models:
+                return
+            models = {expected: models[expected]}
+        today = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+        cutoff = min(today, daily.index[-1] + pd.Timedelta(days=1))
+        match = match_pattern(daily, cutoff, models)
+        if match is None:
+            return
+        pattern, probability = match
+        risk = composite_risk_score(
+            probability, record.get("anomaly_score"), record.get("voltage_irregularity"), record.get("power_factor_loss")
+        )
+        record.update(
+            status="Electricity Theft",
+            theft_pattern=THEFT_PATTERNS[pattern],
+            theft_probability=probability,
+            detection_model=CLIENT_THEFT_PATTERN_DETECTOR,
+            risk_score=risk,
+            risk_level=risk_level_for(risk),
+        )
+
+    def _rescore_theft_patterns(
+        self, predictions: pd.DataFrame, models: dict[str, PatternModel]
+    ) -> pd.DataFrame:
+        if not models or predictions.empty:
+            return predictions
+        rows = predictions.to_dict(orient="records")
+        for row in rows:
+            if row.get("source") != "synthetic_live_demo":
+                continue
+            history = self.telemetry_history.get(str(row["meter_id"]))
+            if history is None or history.empty:
+                continue
+            daily = history.groupby(history["timestamp"].dt.floor("D"))["consumption_kwh"].sum(min_count=1)
+            if pd.notna(row.get("theft_pattern")):
+                base = self._live_theft_baseline(str(row["meter_id"]), row.get("source"), daily)
+                row["theft_pattern"] = None
+                row["status"] = base.get("status", "Insufficient History")
+                row["theft_probability"] = base.get("theft_probability")
+                row.pop("model_theft_probability", None)
+                row["detection_model"] = base.get("detection_model") or (
+                    "SGCC 30-day consumption profile" if base.get("ready") else "warm-up / rule-based anomaly monitor"
+                )
+                self._apply_synthetic_scenarios([row])
+            self._apply_theft_pattern(row, daily, models)
+        return pd.DataFrame(rows)
+
+    def record_theft_pattern_training(
+        self, client_id: str, filename: str, sha256: str, result: PatternTraining,
+    ) -> str:
+        with self.telemetry_lock:
+            if result.model is not None:
+                models = {**self.theft_pattern_models, result.name: result.model}
+                with self.lock:
+                    predictions = self.latest_predictions.copy()
+                rescored = self._limit_synthetic_baseline_alerts(self._rescore_theft_patterns(predictions, models))
+            event_id = tenant_platform.record_live_pattern_trust(
+                client_id, filename, sha256, result.name, accepted=result.model is not None,
+                score=result.trust_score, validation_auc=result.validation_auc, validation_accuracy=result.validation_accuracy,
+            )
+            if result.model is not None:
+                with self.lock:
+                    self.theft_pattern_models = models
+                    self.latest_predictions = rescored
+            return event_id
 
     def _live_forecast_payload(self, meter_forecasts: list[dict[str, Any]]) -> dict[str, Any]:
         ready = [item for item in meter_forecasts if item.get("ready") and item.get("predicted_consumption_kwh") is not None]
@@ -1437,6 +1549,10 @@ class SmartGridRuntime:
         print(f"Live Telegram notification results: {results}", flush=True)
 
     def ingest_telemetry_records(self, records: list[dict[str, Any]]) -> dict[str, Any]:
+        with self.telemetry_lock:
+            return self._ingest_telemetry_records(records)
+
+    def _ingest_telemetry_records(self, records: list[dict[str, Any]]) -> dict[str, Any]:
         if self.live_detector is None:
             if not self.sgcc_live_model_path.exists() or not self.sgcc_live_metadata_path.exists():
                 raise RuntimeError("SGCC live model is not loaded. Start the API bootstrap or train the SGCC live model.")
@@ -1457,12 +1573,16 @@ class SmartGridRuntime:
         synthetic_batch = "source" in frame and frame["source"].eq("synthetic_live_demo").all()
         synthetic_backfill = synthetic_batch and pd.to_datetime(frame["timestamp"]).max() < pd.Timestamp.utcnow().tz_localize(None) - pd.Timedelta(hours=1)
         if not synthetic_batch:
-            dataframe_to_sqlite(frame, "live_telemetry_readings", if_exists="append")
+            dataframe_to_sqlite(frame, "live_telemetry_readings", if_exists="append", db_path=self.paths.database)
         results = []
+        pattern_histories = {}
         meter_forecasts = []
         synthetic_daily_updates = []
         for meter_id, incoming in frame.groupby("meter_id", sort=False):
             previous = self.telemetry_history.get(str(meter_id), pd.DataFrame())
+            if synthetic_batch and not previous.empty and "synthetic_daily_total" in incoming:
+                totals = incoming.loc[incoming["synthetic_daily_total"].eq(True), "timestamp"].dt.floor("D")
+                previous = previous.loc[~previous["timestamp"].dt.floor("D").isin(totals)]
             combined = pd.concat([previous, incoming], ignore_index=True) if not previous.empty else incoming.copy()
             combined["timestamp"] = pd.to_datetime(combined["timestamp"], errors="coerce")
             combined = combined.dropna(subset=["timestamp"]).sort_values("timestamp").drop_duplicates("timestamp", keep="last")
@@ -1478,7 +1598,8 @@ class SmartGridRuntime:
                 combined = combined.loc[combined["timestamp"] >= combined["timestamp"].max() - pd.Timedelta(days=365)].tail(20000).reset_index(drop=True)
             self.telemetry_history[str(meter_id)] = combined
             daily = combined.assign(day=combined["timestamp"].dt.floor("D")).groupby("day")["consumption_kwh"].sum(min_count=1)
-            score = self.live_detector.score_daily_history(daily)
+            latest = incoming.sort_values("timestamp").iloc[-1].to_dict() if synthetic_batch else combined.iloc[-1].to_dict()
+            score = self._live_theft_baseline(str(meter_id), latest.get("source"), daily)
             forecast = self.ceew_forecaster.forecast_next_day(daily) if self.ceew_forecaster else {"ready": False, "reason": "CEEW forecast model is unavailable."}
             score = {**score, "forecast": forecast}
             model_probability = score.get("theft_probability")
@@ -1489,9 +1610,7 @@ class SmartGridRuntime:
                     "Electricity Theft" if float(model_probability) >= calibrated_threshold else "Normal",
                 )
             if forecast.get("ready"):
-                latest_forecast_reading = incoming.sort_values("timestamp").iloc[-1]
-                meter_forecasts.append({"meter_id": str(meter_id), "area": latest_forecast_reading.get("area", "Unassigned"), **forecast})
-            latest = incoming.sort_values("timestamp").iloc[-1].to_dict() if synthetic_batch else combined.iloc[-1].to_dict()
+                meter_forecasts.append({"meter_id": str(meter_id), "area": latest.get("area", "Unassigned"), **forecast})
             # Immediate electrical-quality checks operate before the 30-day
             # classifier warm-up. They are explicitly NOT labelled as theft.
             voltage = pd.to_numeric(pd.Series([latest.get("voltage")]), errors="coerce").iloc[0]
@@ -1502,8 +1621,13 @@ class SmartGridRuntime:
             if electrical_anomaly and score.get("status") != "Electricity Theft":
                 score = {**score, "status": "Anomaly", "electrical_anomaly": True}
             results.append(self._live_prediction_record(str(meter_id), latest, score))
+            if synthetic_batch and self.theft_pattern_models:
+                pattern_histories[str(meter_id)] = daily
         if not synthetic_backfill:
             self._apply_synthetic_scenarios(results)
+        for record in results:
+            if record["meter_id"] in pattern_histories:
+                self._apply_theft_pattern(record, pattern_histories[record["meter_id"]], self.theft_pattern_models)
         predictions = pd.DataFrame(results)
         incoming_meter_ids = set(frame["meter_id"].astype(str))
         with self.lock:
@@ -1511,11 +1635,7 @@ class SmartGridRuntime:
                 retained = self.latest_predictions.loc[~self.latest_predictions["meter_id"].astype(str).isin(predictions["meter_id"].astype(str))]
                 predictions = pd.concat([retained, predictions], ignore_index=True)
             if synthetic_batch:
-                predictions = limit_theft_alerts(
-                    predictions,
-                    max_alerts=SYNTHETIC_MAX_THEFT_METERS,
-                    preferred_meter_id="SIM-MTR-0001",
-                )
+                predictions = self._limit_synthetic_baseline_alerts(predictions)
             incoming_predictions = predictions.loc[
                 predictions["meter_id"].astype(str).isin(incoming_meter_ids)
             ].copy()
@@ -1548,10 +1668,10 @@ class SmartGridRuntime:
                                 ["synthetic_live_demo", day, *meter_ids],
                             )
                         connection.commit()
-                dataframe_to_sqlite(daily_updates, "live_telemetry_readings", if_exists="append")
-        dataframe_to_sqlite(incoming_predictions, "live_predictions")
+                dataframe_to_sqlite(daily_updates, "live_telemetry_readings", if_exists="append", db_path=self.paths.database)
+        dataframe_to_sqlite(incoming_predictions, "live_predictions", db_path=self.paths.database)
         if not synthetic_batch:
-            dataframe_to_sqlite(incoming_predictions, "live_prediction_events", if_exists="append")
+            dataframe_to_sqlite(incoming_predictions, "live_prediction_events", if_exists="append", db_path=self.paths.database)
 
         if not synthetic_backfill:
             with self.lock:
@@ -1603,7 +1723,7 @@ class SmartGridRuntime:
                     self.latest_pole_status = pole_status
                     recent_poles = pd.concat([previous_poles, pole_status], ignore_index=True) if not previous_poles.empty else pole_status.copy()
                     self.recent_pole_status = recent_poles.tail(4000).reset_index(drop=True)
-                dataframe_to_sqlite(pole_status, "live_pole_status")
+                dataframe_to_sqlite(pole_status, "live_pole_status", db_path=self.paths.database)
         with self.lock:
             self._health_payload_cache = None
         if not synthetic_backfill and os.getenv("SMARTGRID_ENABLE_ALERTS", "0") == "1":
@@ -1993,6 +2113,43 @@ def register_client_dataset(payload: ClientDatasetMetadataRequest, request: Requ
 def get_client_updates(request: Request):
     user=_require_role(request,"client")
     return {"updates":tenant_platform.list_client_updates(user["client_id"])}
+
+
+@app.post("/api/client/theft-patterns")
+async def upload_live_theft_pattern(request: Request) -> dict[str, Any]:
+    user = _require_role(request, "client")
+    profile = tenant_platform.client_profile(user["client_id"])
+    if not profile or profile["status"] != "active":
+        raise HTTPException(status_code=403, detail="Client account inactive.")
+    if not runtime.live_mode:
+        raise HTTPException(status_code=409, detail="Theft pattern training is available in live telemetry mode.")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "text/csv":
+        raise HTTPException(status_code=415, detail="Send a text/csv file.")
+    contents = bytearray()
+    async for chunk in request.stream():
+        if len(contents) + len(chunk) > MAX_CSV_BYTES:
+            raise HTTPException(status_code=413, detail="The theft pattern CSV must be 512 KB or smaller.")
+        contents.extend(chunk)
+    try:
+        result = await run_in_threadpool(train_pattern, contents.decode("utf-8-sig"))
+    except (UnicodeError, ValueError) as error:
+        detail = "Save the CSV as UTF-8." if isinstance(error, UnicodeError) else str(error)
+        raise HTTPException(status_code=422, detail=detail) from error
+    filename = unquote(request.headers.get("x-csv-filename", "")).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not filename or len(filename) > 255 or not filename.isprintable():
+        filename = f"{result.name}.csv"
+    event_id = await run_in_threadpool(
+        runtime.record_theft_pattern_training, user["client_id"], filename, hashlib.sha256(contents).hexdigest(), result,
+    )
+    accepted = result.model is not None
+    if accepted:
+        await runtime.broadcast_snapshot()
+    return {
+        "event_id": event_id, "filename": filename, "pattern": result.name, "label": THEFT_PATTERNS[result.name],
+        "accepted": accepted, "profiles": result.profile_count, "trust_score": result.trust_score,
+        "validation_auc": result.validation_auc, "validation_recall": result.validation_recall,
+        "reason": "accepted" if accepted else "The pattern did not separate from other profiles in coordinator validation.",
+    }
 
 
 @app.get("/api/client/rounds")

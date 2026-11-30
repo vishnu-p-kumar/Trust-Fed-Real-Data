@@ -181,4 +181,7 @@ temp/
 # Keep example CSVs only
 !*.example.csv
 !client csv files/1. poisoned csv file/*_training_*.csv
+!client csv files/1. poisoned csv file/poisoned_data.csv
 !client csv files/2. correct csv file/*_training_*.csv
+!client csv files/2. correct csv file/clear_data.csv
+!client csv files/teft/*.csv

@@ -118,9 +118,23 @@ def test_poison_marker_fraction_changes_bounded_file_trust_scores():
             round_id,[-0.1,-0.2],0.0,599,validation_auc=0.72,poisoned_row_count=marker_count)
         assert not result["accepted"]
         poisoned_scores.append(result["trust_score"])
-    assert clean["trust_score"] == 0.925
+    assert clean["trust_score"] == pytest.approx(0.785)
     assert all(0.0 <= score <= 1.0 for score in [clean["trust_score"], *poisoned_scores])
     assert clean["trust_score"] > poisoned_scores[0] > poisoned_scores[1] > poisoned_scores[2] > poisoned_scores[3] > poisoned_scores[4]
+
+
+def test_scores_distinguish_high_auc_and_markers_when_coordinator_auc_is_low():
+    client = make_client("Utility Distinct Uploads")
+    scores = []
+    for auc, marked_count in [(0.89, 0), (0.87, 0), (0.09, 12), (0.10, 30), (0.11, 60)]:
+        round_id = tp.create_round()["round_id"]
+        update = tp.submit_update_for_session(
+            client["client_id"], round_id, [0.1, 0.2], 0.0, 600,
+            validation_auc=auc, poisoned_row_count=marked_count,
+        )
+        assert update["accepted"] is (marked_count == 0)
+        scores.append(update["trust_score"])
+    assert all(first > second for first, second in zip(scores, scores[1:]))
 
 
 def test_legacy_out_of_range_trust_scores_are_rebuilt_from_evidence():
@@ -132,7 +146,7 @@ def test_legacy_out_of_range_trust_scores_are_rebuilt_from_evidence():
           (client["client_id"],round_id,2.475,1.0,0.5,0.72,0.9,0.35,0.0,"client_reported_poison_marker:209 rows",time.time()))
     tp.init_db()
     repaired=tp.list_trust(client["client_id"])[0]
-    assert repaired["score"] == pytest.approx(0.8725)
+    assert repaired["score"] == pytest.approx(0.7325)
     assert 0.0 <= repaired["score"] <= 1.0
     assert tp.verify_audit_chain()["valid"]
 

@@ -1,6 +1,6 @@
 ﻿# Part 3: Federated research, weather impact, and federated clients
 
-This part covers the research experiment and the separate client/coordinator platform. They share federated-learning concepts, but they are different paths with different goals and should not be read as one production system.
+This part covers simulated federated research, the registered client/coordinator workflow, live theft pattern training, and weather analysis. The three learning workflows use different reference data and assign trust for different purposes.
 
 ## 1. Federated research
 
@@ -10,13 +10,17 @@ The Federated Research page runs controlled experiments comparing aggregation an
 
 ### Experiment architecture
 
-The API experiment endpoint reads the processed SGCC meter-feature dataset and passes labelled client data into src/federated/experiment.py. The experiment partitions records among simulated clients, trains local model updates, and compares methods including FedAvg, FedProx, trimmed mean, Multi-Krum, trust-weighted aggregation, and HATTA. HATTA combines trust-weighted aggregation with coordinate-wise trimmed aggregation. The experiment uses held-out validation/test records to measure utility and applies trust/anomaly logic to decide whether a client update appears harmful.
+The API experiment endpoint reads the processed SGCC meter-feature dataset and passes labeled data to `src/federated/experiment.py`. The runner partitions the training records among simulated clients. Each client learns a binary logistic regression model with minibatch gradient descent. The model starts from zero weights and bias, and later rounds start from the current global parameters for that experiment method. The coordinator combines parameter changes, then evaluates performance on held-out records. FedAvg, FedProx, trimmed mean, Multi-Krum, trust-weighted aggregation, and HATTA are training or aggregation methods for this shared model. Centralized and client-only logistic models provide reference results.
+
+The runner defaults to eight simulated clients, eight rounds, three local epochs, batches of 64, learning rate 0.12, update norm limit 5.0, FedProx coefficient 0.01, trim fraction 0.10, and a 50/50 HATTA blend of trust-weighted and trimmed updates. A caller can override these values. Use the configuration reported by the run when comparing results.
 
 When called directly without a dataset, the experiment module can create a synthetic classification fixture. The API route is intended to supply SGCC data; the fixture and API-backed experiment should not be conflated. Client attackers in this research runner are simulated. Security metrics depend on the attack setting: with no attackers configured there is nobody to detect, so detection precision and recall can be zero or undefined while honest false accusations remain zero. Zero detection in a no-attack run does not prove the detector will always fail.
 
 ### Trust and detection behavior
 
-The research trust logic scores updates using validation impact and other signals such as update similarity and integrity. Validation harm is measured by whether an update worsens held-out validation log loss; thresholding uses robust statistics such as a median and median absolute deviation, with suspicion requiring repeated evidence across rounds by default. Repetition reduces reactions to a single noisy round, but adds detection delay. HATTA and trust-based methods are hypotheses under evaluation. Results vary with data partition, client count, class balance, attack type, random seed, and parameters.
+Each simulated client starts at trust 0.50. Validation harm is the positive increase in held-out log loss after applying that client's update. Utility is `clip(1 − harm / max(previous validation loss, 1e−8), 0, 1)`. Integrity is 1 for a finite update within the norm limit and decreases in proportion to the clipping required above that limit. Temporal consistency is 0.50 for the first observed update and uses scaled cosine similarity to the client's previous update thereafter.
+
+For an unflagged client, the default update is `clip(0.55 × previous trust + 0.25 × utility + 0.12 × integrity + 0.08 × temporal consistency + 0.08 × max(0, 0.50 − previous trust), 0, 1)`. The default suspicion evidence combines validation harm and norm excess. The round threshold is the median evidence plus 2.5 times the scaled median absolute deviation, with a floor of `1e−6`. The runner flags a client after two consecutive rounds above the threshold by default and reduces trust exponentially according to the excess evidence, with a floor of 0.01. A separately calibrated threshold can be supplied. HATTA and trust-weighted aggregation use trust and sample counts to weight the clipped client updates.
 
 ### Why compare multiple aggregators
 
@@ -42,13 +46,70 @@ Temperature is a useful context variable because heating, cooling, and seasonal 
 
 The Federated Clients area is a separate prototype for client enrollment, update submission, coordinator aggregation, and audit history. Its implementation is primarily in src/federated/tenant_platform.py with API routes in api/main.py and SQLite state in the configured federated database.
 
-The coordinator records client identity/status, dataset metadata, trust state, round records, update metadata, audit events, and global model state. A client agent processes its local CSV and submits a model update; the coordinator is designed to receive metadata and weight vectors rather than the raw CSV. Admin routes manage clients and rounds; client routes expose a client's profile, datasets, trust, rounds, and update submission.
+The admin enrolls clients and opens a round. A signed-in client chooses a CSV and the round in the browser, or uses the Python client agent. The client trains locally, registers dataset metadata such as filename, SHA-256, and row count, and submits the trained weights, bias, feature order, sample count, and number of rows marked `is_poisoned=1`. Raw federated CSV rows stay with the client.
 
-### Update validation and trust
+### Models and training parameters
 
-The platform authenticates client/admin actions, checks update shape and finite values, verifies client and round identifiers, rejects duplicates and schema mismatches, and validates integrity information such as canonical update hashes and HMAC signatures. It also checks validation AUC and poison markers and applies a trust threshold before accepting an update. Trust combines integrity, similarity to prior/global updates, validation performance, and poisoning indicators according to the implementation's configured weights. A new client has limited history, so similarity evidence is necessarily weak at first.
+The client trains **binary logistic regression** with target `is_theft`. Its probability is `sigmoid(weights · features + bias)`. The server stores the federated global model as the same logistic weights and bias plus a feature order and version. The five default inputs use fixed transforms of the form `(value − center) / scale`.
 
-Accepted updates are passed through the platform's aggregation path and recorded for the round and audit history. Aggregation methods include sample-weighted FedAvg and robust options such as trimmed mean, trust-weighted aggregation, and Multi-Krum, with clipping or privacy controls where configured. The exact route and active settings determine which aggregator is used.
+| Input | Center | Scale |
+| --- | ---: | ---: |
+| `voltage` | 230 | 20 |
+| `current` | 0 | 10 |
+| `power` | 0 | 2 |
+| `consumption_kwh` | 0 | 0.5 |
+| `power_factor` | 0.9 | 0.2 |
+
+The browser defaults to 20 epochs and a learning rate of 0.03. It balances the two label classes, uses an L2 coefficient of `0.0001` on the weights, clips gradients to `[-10, 10]`, and limits the standardized weight norm to 20. The Python agent exposes epochs and learning rate as options and uses the same transforms and defaults. Both convert the model parameters back to raw feature units for submission.
+
+### How the coordinator scores an upload
+
+The coordinator checks client and round status, signature, finite parameters, feature order, and whether the client has already submitted in that round. Browser submissions use the authenticated session and server-side signing. The independent agent supplies an HMAC signature. The signature verifies the update's origin and integrity. The coordinator evaluates the submitted logistic model on its labeled reference data. In live mode the default reference is generated from 120 synthetic meters over 14 days, with bypass theft simulated for a subset. The server uses up to 10,000 usable reference rows and calculates ROC AUC from the raw logits and accuracy at a zero logit. The CSV's own labels train the submitted model, while coordinator reference labels measure its validation performance.
+
+All score inputs are on a 0 to 1 scale. Here, `clip(x)` means limiting `x` to `[0, 1]`.
+
+| Symbol | Evidence | Calculation |
+| --- | --- | --- |
+| `I` | Integrity | 1 for a verified signature on a scored submission |
+| `S` | Global-model similarity | `clip(1 − norm(w − global_w) / max(norm(w), norm(global_w), 1e−9))` when global weights exist |
+| `A` | Validation | Full ROC AUC on the coordinator's reference data |
+| `M` | Reported poison markers | Marked rows divided by submitted rows |
+| `R` | Poisoning risk | `max(M, clip((0.55 − A) / 0.55))` |
+
+```text
+trust = clip(0.20 × I + 0.15 × S + 0.50 × A + 0.15 × (1 − R) − 0.50 × M)
+```
+
+The dashboard displays the stored score as a percentage. Full-range AUC lets two strong clean files receive different scores. The explicit marker deduction lets the score reflect different marker fractions even when poor validation dominates `R`. Identical evidence produces identical scores. Any reported marker rejects the update. With zero markers, acceptance requires AUC of at least 0.55, trust of at least 0.55, and verified integrity. Accuracy is recorded and used when checking the aggregate.
+
+### First-time uploader
+
+1. **New client in a fresh installation.** The initial global model is version 0 with no weights. Local training starts from zero weights and bias, and the coordinator uses a neutral similarity of 0.50. The first score is calculated from that upload's integrity, validation AUC, and poisoning evidence.
+2. **New client joining an existing installation.** The client initializes from the current global weights and bias. The coordinator computes similarity against those weights on the first upload. The same validation and acceptance rules apply regardless of the client's earlier history.
+3. **Example.** A clean, verified upload at version 0 with AUC 0.891213 has `I=1`, `S=0.50`, `M=0`, and `R=0`. Its score is `0.20 + 0.075 + 0.4456065 + 0.15 = 0.8706065`, or **87.06%**. The update is eligible for aggregation.
+
+### What happens at aggregation
+
+The admin aggregates accepted updates when ready. Each update receives a peer-similarity score against the coordinate-wise median of the other accepted weight vectors. With a single accepted update, peer similarity is 0.50. The coordinator multiplies each update's sample count by `0.75 × submission trust + 0.25 × peer similarity`, normalizes the resulting weights, and uses them to average the model weights and biases. The dashboard records the peer comparison and final aggregation weight.
+
+The coordinator compares the candidate model to the current reference baseline. A drop greater than 0.005 in accuracy or 0.01 in AUC triggers the quality guard. It attempts to remove updates that improve the aggregate when excluded, deducts 0.25 trust from removed updates with a floor at zero, and rejects the aggregate if the guard cannot find an acceptable result. If `TRUSTFED_DP_ENABLED` is set, the coordinator clips complete parameter vectors, adds Gaussian noise, tracks the configured privacy budget, and revalidates before publishing. This workflow uses the weighted average and quality guard described here. The research comparison above runs its own aggregation methods.
+
+### Live theft pattern uploads and their trust score
+
+The **Live theft pattern training** form accepts each labeled CSV from `client csv files/teft`. It sends the file to the server to train a **class-balanced logistic regression** classifier per pattern. Training requires at least five positive meter profiles and five normal profiles, each containing 30 consecutive daily readings. The classifier standardizes ten profile features derived from daily energy normalized by peak, including mean, spread, low-day frequency and adjacency, differences at lags 1, 2, 7 and 10, and weekday versus weekend and weekly trend features. Region is descriptive metadata.
+
+The server fits the model using the upload and additional synthetic negatives. It validates on separate coordinator profiles and calculates a live upload trust score with equal weight for both classes.
+
+```text
+live trust = (mean probability on target-pattern profiles
+              + mean (1 − probability) on other profiles) / 2
+```
+
+The classifier is enabled if the 10th percentile of target-pattern probabilities is at least 0.70 and at least 0.10 above the largest negative probability. The detection threshold is the midpoint of those two probability statistics, with a minimum of 0.65. The result records trust, ROC AUC, and recall. An evaluated file that fails the separation check receives a score and a rejection record. A malformed file is rejected before evaluation.
+
+A first live upload uses this validation formula immediately and needs no federated round or global-model similarity. An accepted upload activates its classifier in the current API session and rescores synthetic meter history. For example, an Electronic City client can upload `flatline.csv` and activate detection for the corresponding Whitefield meter. The admin alert uses the meter's region and the trust record uses the uploader's account. API restarts clear active live classifiers. Saved meter telemetry and trust records allow a new upload to be evaluated against available history.
+
+The regular live SGCC theft detector is a **histogram gradient boosting classifier** trained on 26 features from 30-day consumption windows, with a customer-disjoint validation split and a calibrated threshold. Its outputs classify meters. The tenant logistic federation and the uploaded live pattern classifier each calculate their own trust evidence as described above.
 
 ### Why this architecture is used
 
@@ -104,6 +165,9 @@ A federated metric is meaningful only with its data source, split strategy, numb
 - Federated experiment, methods, metrics: src/federated/experiment.py
 - Aggregators and trust logic: src/federated/aggregators.py, src/federated/trust.py
 - Client platform, persistence, and update checks: src/federated/tenant_platform.py
+- Browser and agent model training: dashboard/client/app.js and client_agent/client_agent.py
+- Live CSV pattern training and trust evidence: src/live_theft_patterns.py and api/main.py
+- SGCC live detector: src/sgcc_live_model.py
 - Active local audit chain: src/federated/tenant_platform.py and api/main.py at /api/admin/audit
 - Hash-linked ledger primitive: src/federated/blockchain_ledger.py
 - Fabric chaincode starter (not deployed or integrated): blockchain/fabric-chaincode/README.md and main.go

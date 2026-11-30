@@ -10,8 +10,8 @@ Both samples are synthetic/demo data derived from the two CSVs supplied for this
 ## Client upload set
 
 - `clenet.csv` combines 1,000 clean rows and 600 marked poisoned rows. It is a single mixed demonstration file; because it contains `is_poisoned=1` rows, the client portal should reject its update.
-- `clear data/clear_data.csv` contains the clean rows with `is_poisoned=0` and is suitable for a clean client upload.
-- `poisoned data/poisoned_data.csv` contains the poisoned rows with `is_poisoned=1` so the portal can identify and reject the marked update.
+- `2. correct csv file/clear_data.csv` contains the clean rows with `is_poisoned=0` and is suitable for a clean client upload.
+- `1. poisoned csv file/poisoned_data.csv` contains the poisoned rows with `is_poisoned=1` so the portal can identify and reject the marked update.
 
 All three files retain the portal's default features (`voltage`, `current`, `power`, `consumption_kwh`, `power_factor`) and `is_theft` label. These are synthetic client examples, not utility data.
 
@@ -24,4 +24,22 @@ Upload one file per client in a separate open round. In the client portal, keep 
 - `2. correct csv file/clear_training_1.csv` through `clear_training_5.csv` contain clean binary labels and `is_poisoned=0`. Their sample sizes and small feature-distribution shifts vary so local training produces different updates.
 - `1. poisoned csv file/poisoned_training_1.csv` through `poisoned_training_5.csv` contain progressively more flipped labels (2%, 5%, 10%, 20%, 35%). Flipped rows carry `is_poisoned=1`, which the portal reports to the coordinator as a poisoning signal.
 
-These are synthetic demonstration datasets. Trust scores depend on the coordinator's validation AUC and peer similarity for the submitted model, so exact scores can vary with the current global model and other round participants. The poisoned set is expected to be rejected when its marker is reported; use each file in its own round to compare the resulting trust records.
+These are synthetic demonstration datasets. Each federated trust score uses the submitted update's integrity, similarity to the starting global model, full-range coordinator validation AUC, and poisoning evidence. The share of marked rows contributes a separate penalty. A reported marker rejects the upload. Use a fresh round per file with the same starting model to compare their scores.
+
+## Live theft pattern samples
+
+Start the project in live telemetry mode with the synthetic sender enabled. Run at least nine meters and keep the 30-day warm-up. Restart an already-running sender to refresh the meter histories with the current region assignments.
+
+Sign in as a client and upload each file from `teft/` under **Live theft pattern training**. This form sends the CSV to the API and needs no federated round. Each file contains 720 daily readings from 24 labeled synthetic meter profiles, split evenly between the named pattern and normal consumption. The server validates each trained classifier on separate synthetic profiles before adding it to live scoring.
+
+Each CSV includes the synthetic meter's demo region as metadata. The classifier uses daily energy and dates for detection.
+
+| File | Synthetic meter | Demo region | Area | Daily consumption pattern |
+| --- | --- | --- | --- | --- |
+| `flatline.csv` | SIM-MTR-0003 | Bengaluru Far East | Whitefield | Nearly constant daily energy |
+| `alternate_day.csv` | SIM-MTR-0004 | Bengaluru Outer South | Electronic City | Lower usage readings every other day |
+| `block_dropout.csv` | SIM-MTR-0007 | Bengaluru Southeast | Koramangala | Repeated blocks of three near-zero days |
+| `weekend_undercount.csv` | SIM-MTR-0008 | Bengaluru East | Indiranagar | Lower usage readings every weekend |
+| `weekly_decline.csv` | SIM-MTR-0009 | Bengaluru North | Hebbal | Daily readings decline across the week and reset on Monday |
+
+In the admin **Electricity Theft Detection** panel, check the **Detected Pattern** column. On every API start, each demo meter waits for its corresponding CSV upload before it can be classified as theft. A successful upload immediately checks available history for a match using 30 complete UTC days of energy. The upload shows a trust score based on how much confidence the trained model assigns to the correct class on held-out synthetic profiles. Scored uploads appear in the client and admin trust histories. Telemetry and trust history are available after restart.
