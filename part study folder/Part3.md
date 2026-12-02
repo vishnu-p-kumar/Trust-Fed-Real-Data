@@ -28,11 +28,23 @@ FedAvg is a simple sample/weight-based baseline and is easy to interpret, but ca
 
 Differential privacy is optional and disabled by default in the research configuration. Do not claim privacy guarantees for a run unless the privacy mechanism is enabled and its parameters/accounting are reported. Synthetic clients and simulated attacks are not evidence of deployment readiness.
 
+### Dashboard graphs and parameters
+
+The dashboard sends its run settings to `POST /api/research/experiments`. The form starts with a moderate non-IID partition, no simulated attack, 8 clients, 5 rounds, 2 local epochs, batch size 64, learning rate 0.12, and seed 42. The attacked-client fraction and intensity fields start at 0.25 and 4, respectively. They describe the selected simulation scenario when an attack is enabled. These are the dashboard form defaults. The standalone runner has its own defaults as described above.
+
+| Dashboard graph | Parameters and calculation | How to read it |
+| --- | --- | --- |
+| **Global model comparison** | Each horizontal bar is a method (Centralized, FedAvg, Trimmed mean, Trust weighted, or HATTA). Its length is the selected test metric on a 0–1 scale. F1 is the harmonic mean of precision and recall. PR AUC is computed as average precision. ROC AUC summarizes ranking across false-positive and true-positive rates. | Compare bars within the same run and metric. F1 depends on the classification threshold. Average precision is useful when the positive class is rare. The experiment stores results for additional methods beyond the five shown here. |
+| **Client trust by participant** | One row per simulated `client_id`, sorted by final `trust` from low to high. Bar length is trust on a 0–1 scale. Scores below 0.40 have a low-trust visual style. The simulated role comes from `security.malicious_clients` and the displayed detection outcome comes from `security.flagged_clients`. | Read the role and detection outcome separately from the numeric trust score. The 0.40 color boundary is a display setting. The evidence and flagging rules are described above. |
+| **Round progress** | Each row is a training round. Bar length is `mean_trust` on a 0–1 scale. The adjacent PR value is HATTA's `validation_pr_auc` for that round. | Track trust and validation performance over training. The PR values here use the validation split, while Global model comparison reports held-out test metrics. |
+
+The **Security and communication** cards give context for the charts. Detection precision is the fraction of flagged clients that were simulated attackers. Detection recall is the fraction of simulated attackers flagged. The honest false accusation rate is the fraction of benign clients flagged. The implementation guards zero denominators and can report zero when there is no eligible group. Bytes transferred are recorded by the experiment runner. Sources are the [Federated Research page](../dashboard/sections/federated_research.html) and [experiment metrics](../src/federated/experiment.py).
+
 ## 2. Weather Impact Analysis
 
 ### User function and data flow
 
-The Weather Impact page compares consumption observations with weather conditions for the selected areas. The backend obtains current and hourly historical weather by area through the weather service and combines it with recent meter data. The API groups observations into temperature bands and returns band summaries, weather series, and consumption-versus-temperature points. The frontend plots the time series and scatter view to help staff inspect patterns.
+The Weather Impact page uses two data paths. The weather service supplies current area conditions and aggregates hourly weather into daily history. Separately, `/weather-impact` uses weather fields already present in meter records to build consumption scatter points and temperature-band means. The frontend joins current area weather to the latest area demand snapshot by area name.
 
 Weather retrieval uses Open-Meteo in the dashboard bundle. If a remote fetch fails, the service can provide deterministic synthetic hourly weather and marks the source as synthetic. The source label matters: an operator should distinguish fetched observations from generated fallback values.
 
@@ -40,11 +52,28 @@ Weather retrieval uses Open-Meteo in the dashboard bundle. If a remote fetch fai
 
 Temperature is a useful context variable because heating, cooling, and seasonal behavior can change electricity demand. Grouped comparisons and scatter plots can show associations worth investigating. They are descriptive: they do not prove that weather caused a consumption change. Occupancy, tariffs, appliance mix, outages, meter coverage, and time-of-week can also influence use. A causal or predictive weather model would require aligned, sufficiently complete observations and a validation design that controls for these effects.
 
+### Dashboard graphs and parameters
+
+| Dashboard graph | Parameters and calculation | How to read it |
+| --- | --- | --- |
+| **Temperature vs Consumption** | X-axis is meter-record `temperature` (°C). Y-axis is `consumption_kwh`. Each dot is one of up to 240 recent rows from the combined historical and recent prediction data. Hover shows `area`. Color is `wastage_score` and size is `8 + 24 × wastage_score`. | Compare consumption across temperatures and use marker appearance to locate higher wastage scores. In live mode, wastage is derived from power factor. The plot needs weather-enriched meter data, and null numeric values in returned rows can display at zero. |
+| **Weather Band Demand** | X-axis is `temperature_band`. Left axis shows mean `consumption_kwh` and right axis shows mean `wastage_score`. The API groups up to 4,000 historical rows plus recent prediction rows. If no band column exists, the code bins °C values into cool (above −10 through 20), mild (above 20 through 26), warm (above 26 through 32), and hot (above 32 through 50). | Compare mean consumption per record within each band. Group composition and available readings can differ by band. |
+| **Area Weather vs Demand** | X-axis is Bengaluru area. Bars show `/overview` area demand in kWh from the latest available meter readings. The two lines show current area temperature (°C) and relative humidity (%), each on its own axis. The frontend joins on the area name and renders unmatched demand as zero. | Compare weather and demand for a given area. The line connects area categories, and weather and meter reading times can differ. |
+| **Daily Rainfall Across Bengaluru Areas** | X-axis is local calendar date (Asia/Kolkata). The API sums hourly precipitation for each area and date. Y-axis is the sum of those daily area totals divided by the number of returned area rows for that date, in mm/day, over the requested 30-day window. | Follow the average rainfall across reporting areas. The first or latest date can contain partial-day readings. Check the weather source status because the calculation can include synthetic estimates when the remote request fails. |
+
+The rainfall summary counts areas with a positive sum across returned days. Wind speed and weather condition appear in the weather summary but do not enter the plotted demand or rainfall calculations. Sources are the [Weather Impact page](../dashboard/sections/weather_impact.html), [weather service](../src/weather_api.py), [weather grouping](../src/preprocess.py), and [weather API payload](../api/main.py).
+
 ## 3. Federated clients
 
 ### Purpose and architecture
 
 The Federated Clients area is a separate prototype for client enrollment, update submission, coordinator aggregation, and audit history. Its implementation is primarily in src/federated/tenant_platform.py with API routes in api/main.py and SQLite state in the configured federated database.
+
+### Dashboard trust bars and parameters
+
+In **Federated Clients**, the admin trust table shows one horizontal score bar per trust event returned by `/api/admin/trust`. The displayed width is `100 × score` percent after bounding the stored score to 0–1. The bar is green at 0.80 or above, amber from 0.50 to below 0.80, and red below 0.50. Use the client ID and round or upload label to identify the event. The result and weight columns explain the acceptance decision and aggregation weight. The bar color represents the stored score. The signed-in client workspace displays its own scores and history as percentages and table values. Sources are the [admin trust display](../dashboard/admin/clients.js) and [client workspace](../dashboard/client/app.js).
+
+### Client submission flow
 
 The admin enrolls clients and opens a round. A signed-in client chooses a CSV and the round in the browser, or uses the Python client agent. The client trains locally, registers dataset metadata such as filename, SHA-256, and row count, and submits the trained weights, bias, feature order, sample count, and number of rows marked `is_poisoned=1`. Raw federated CSV rows stay with the client.
 
@@ -172,4 +201,4 @@ A federated metric is meaningful only with its data source, split strategy, numb
 - Hash-linked ledger primitive: src/federated/blockchain_ledger.py
 - Fabric chaincode starter (not deployed or integrated): blockchain/fabric-chaincode/README.md and main.go
 - Weather source and fallback: src/weather_api.py and api/main.py
-- Weather dashboard: dashboard/weather_impact.html
+- Weather dashboard: dashboard/sections/weather_impact.html

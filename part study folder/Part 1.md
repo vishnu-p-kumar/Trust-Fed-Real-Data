@@ -2,6 +2,17 @@
 
 This study follows the project path from meter readings to theft indicators, anomaly signals, and consumption forecasts. The key distinction is between the default live SGCC classifier, electrical rule checks, and optional demonstration models. These outputs support investigation; they do not independently establish electricity theft.
 
+## Overview and Live Monitoring graphs
+
+| Dashboard graph | Parameters and calculation | How to read it |
+| --- | --- | --- |
+| **Live Demand Pulse** (Overview) and **Electricity Consumption Time Series** (Live Monitoring) | X-axis is the latest 24 distinct timestamps in the recent prediction buffer. The left axis sums `consumption_kwh` by exact timestamp. The right axis shows the sum of `is_anomaly` flags and the count of records with `status = Electricity Theft` at each timestamp. Source is `/overview`. | Compare energy and flag counts on their respective axes. A timestamp can contain readings from only part of the fleet. Changes in reporting coverage can affect the total. |
+| **Region-Wise Consumption** (Overview) and **Region-Wise Energy Usage** (Live Monitoring) | X-axis is `area`. Y-axis is the sum of `consumption_kwh` from the latest available record for each meter in that area. Areas are sorted by total energy. Source is `/overview`. | Compare current area totals. Meter coverage, interval duration, and reading freshness affect the comparison. |
+| **Risk Distribution Panel** (Overview) | X-axis shows the first 10 areas ranked by average `risk_score`, with `critical_count` breaking ties. The left axis shows mean risk on a 0–100 scale. The right axis counts meters whose risk level is Critical. Sources are `/risk-scores` and the distribution in `/overview`. | The mean shows the area's typical investigation priority. The count shows how many meters reached the Critical classification and can be higher in areas with more meters. The risk calculation is explained in Section 1. |
+| **Peak Load Analysis** (Live Monitoring) | X-axis is `meter_id`. Y-axis plots the 12 highest `power` values from the meter records returned by the API. Red means Electricity Theft, orange means Anomaly, and teal covers other statuses. Missing power is plotted as zero. Initial fetch uses `/meters?limit=20`; live snapshots can supply 16 rows. | This ranks the current meter sample. The chart labels power as kW, but it plots the raw value and the live telemetry API documents that field in watts. Verify the source unit before comparing magnitudes. |
+
+Frontend sources are [Overview](../dashboard/sections/overview.html) and [Live Monitoring](../dashboard/sections/live_monitoring.html). The API builds these snapshots in [api/main.py](../api/main.py).
+
 ## 1. Electricity theft detection
 
 ### Purpose and user function
@@ -42,6 +53,19 @@ The live API also applies checks for low voltage, high voltage, and low power fa
 
 The benchmark training path holds out customers so a customer's rows do not appear in both training and test groups. It reports classification metrics and uses a recall-oriented threshold-selection step. Dataset composition, class imbalance, customer variation, and the threshold all affect precision and recall. A high probability is model confidence relative to training data, not a legal conclusion or causal explanation.
 
+### Dashboard graphs and parameters
+
+| Dashboard graph | Parameters and calculation | How to read it |
+| --- | --- | --- |
+| **Risk Distribution by Region** | X-axis shows the first 10 areas returned by `/risk-scores`, sorted by average score and then Critical count. Bars show mean `risk_score` on the left axis. The line shows `critical_count` on the right axis. | Compare average risk and the number of Critical meters separately. A meter with pending theft scoring can contribute a numeric risk score to the area mean while its risk level remains Pending. |
+| **Theft Probability Surface** | Each dot is one record from `/theft`. X-axis is `anomaly_score`. Y-axis is `theft_probability × 100` on a 0–100% scale. Color represents `risk_score` and marker size is `10 + risk_score / 8`. Hover shows meter ID, area, and the stated reason. Initial fetch requests up to 80 rows. The endpoint returns flagged theft records if any exist and otherwise returns ranked meter records. | Read electrical severity on the horizontal axis and the model result on the vertical axis. A missing probability is rendered at 0%, so check the meter status for Insufficient History. Search and area filters apply to the table. |
+
+Live composite risk is `100 × (0.60 × theft probability + 0.25 × anomaly score + 0.15 × operational context)`. Components are bounded to 0–1. Live operational context takes the larger of voltage irregularity (`abs(voltage − 230) / 50`) and power-factor loss (`1 − power factor`). The demo scoring path can also use the night-usage ratio. Risk bands are Low below 35, Medium from 35 to below 60, High from 60 to below 80, and Critical at 80 or above. The SGCC theft classification threshold is read from model metadata and applies to the theft probability.
+
+The SGCC probability uses 26 inputs from the 30-day daily kWh profile. They cover mean, standard deviation, median, minimum, maximum, the 10th/25th/75th/90th percentiles, interquartile range, coefficient of variation, zero-day and missing-day rates, the earliest/middle/latest third means, the latest-minus-earliest mean difference, mean and standard deviation of daily changes, mean absolute daily change, lag-1 and lag-7 autocorrelation, weekday and weekend means, the share of days exceeding the 90th percentile, and the trend slope in kWh/day.
+
+Sources are the [Theft Detection page](../dashboard/sections/theft_detection.html), [risk scoring](../src/risk_scoring.py), [SGCC feature extraction](../src/sgcc_live_model.py), and [the live scoring API](../api/main.py).
+
 ## 2. Anomaly detection
 
 ### User function and architecture
@@ -58,6 +82,19 @@ A labelled theft model asks whether patterns resemble labelled theft examples. A
 
 Rules are fast and easy to explain, but depend on suitable limits and can miss subtle patterns. IsolationForest handles mixed multivariate irregularity without labels, but its results depend on the reference data and contamination assumptions. A supervised classifier needs reliable labels and may miss new attack types. More specialized alternatives include robust statistical control charts, one-class SVM, and sequence autoencoders; they require validation, calibration, and a defensible definition of normal behavior. The repository's legacy detector is optional demo functionality, not a replacement for live telemetry rules or the SGCC classifier.
 
+### Dashboard graphs and parameters
+
+Both charts use flagged records from `/anomalies`, ranked by anomaly score and then risk score, with an initial request limit of 80. The endpoint includes latest records with `is_anomaly = 1` or `status = Anomaly`.
+
+| Dashboard graph | Parameters and calculation | How to read it |
+| --- | --- | --- |
+| **Anomaly Score Distribution** | X-axis groups returned `anomaly_score` values into 4–8 bins based on sample size and score range. Y-axis is the number of returned records in each bin. | Shows whether the selected anomaly records cluster at similar severity levels. Its counts describe the returned sample. |
+| **Suspicious Meter Scatter** | X-axis is the latest `consumption_kwh`. Y-axis and marker color represent `anomaly_score` on the 0–1 scale. Marker size is `10 + 24 × anomaly_score`. Hover identifies meter and area. | Compare electrical severity across consumption levels. Consumption positions the dot. The live score comes from electrical measurements. |
+
+The live electrical severity is the largest of the applicable deviations, each capped at 1. It uses `(180 − voltage) / 30` below 180 V, `(voltage − 260) / 40` above 260 V, and `(0.65 − power factor) / 0.25` below power factor 0.65. With no applicable deviations the score is zero. The electrical check triggers at 0.70 or above. A meter already classified as Electricity Theft retains that status when the electrical check also triggers.
+
+Sources are the [Anomaly Detection page](../dashboard/sections/anomaly_detection.html), [histogram helper](../dashboard/components/charts.js), and [live anomaly rules](../api/main.py).
+
 ## 3. Demand forecast
 
 ### Live per-meter forecast
@@ -73,6 +110,15 @@ A compact lag-feature model is practical for short-horizon meter forecasting and
 ### Legacy aggregate demo forecasters
 
 src/demand_forecasting.py and src/transformer_forecasting.py contain separate sequence-oriented demonstration paths, including LSTM and Transformer approaches with simpler fallback patterns. They should not be confused with the default live per-meter CEEW predictor. Aggregate demo forecasts and live meter forecasts have different inputs, targets, and evaluation contexts.
+
+### Dashboard graphs and parameters
+
+| Dashboard graph | Parameters and calculation | How to read it |
+| --- | --- | --- |
+| **Next-day Forecast by Bengaluru Zone** | X-axis is `area`. Y-axis sums `predicted_consumption_kwh` for ready meters in that zone. Each meter prediction uses seven recent valid daily kWh values, their mean and standard deviation, and the target weekday encoded as sine and cosine. With persistence selected, the prediction is the latest valid daily kWh. | Compare expected next-day kWh across zones with ready meters. Missing zones can reflect incomplete history. When no area forecasts arrive, the same panel looks for demo LSTM and Transformer series and plots forecast step against kWh if those series exist. |
+| **Forecast Horizons** | X-axis is Next Hour, Next Day, and Next Week. Y-axis is forecast kWh from `/forecast`. In live mode, Next Day sums ready meter forecasts, Next Hour divides that sum by 24, and Next Week multiplies it by 7. | The next-day bar is the model-based forecast. The hourly and weekly values assume a uniform hour or a repeated day, respectively. These totals cover different durations. With no ready meters, the graph can show zero placeholders. |
+
+Sources are the [Demand Forecast page](../dashboard/sections/demand_forecast.html), [comparison chart](../dashboard/components/forecast.js), and [CEEW forecaster](../src/ceew_forecaster.py).
 
 ## Source map
 
